@@ -1,0 +1,12 @@
+{
+  "name": "chat-mindmap",
+  "displayName": "Chat MindMap",
+  "version": "1.0.0",
+  "description": "Interactive semantic mind map side-pane plugin for Antigravity conversations: visualize discussion structure, inspect full turn transcripts, cite context, fork new conversations, and export to Markdown/SVG/PNG.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开思维导图面板并梳理当前对话脉络",
+    "将我们刚才的讨论整理成结构化思维导图",
+    "重新归纳并优化当前对话的思维导图结构"
+  ]
+}

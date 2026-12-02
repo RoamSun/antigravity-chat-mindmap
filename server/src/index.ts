@@ -1,0 +1,402 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import { MindMapStore } from './store.js';
+import { findLatestConversationId, getTurnDetails } from './transcript.js';
+import type { MindMapDocument, MindMapOperation } from './types.js';
+
+const APP_URI = 'ui://chat-mindmap/app.html';
+const APP_MIME = 'text/html;profile=mcp-app';
+
+function parseArg(prefix: string): string | undefined {
+  for (const arg of process.argv.slice(2)) {
+    if (arg.startsWith(prefix)) {
+      return arg.slice(prefix.length);
+    }
+  }
+  return undefined;
+}
+
+const dataDir =
+  parseArg('--data-dir=') ||
+  process.env.CHAT_MINDMAP_DATA_DIR ||
+  path.join(os.homedir(), '.gemini', 'config', 'plugins', 'chat-mindmap', 'data');
+
+const htmlPath =
+  process.env.CHAT_MINDMAP_HTML ||
+  parseArg('--html-path=') ||
+  path.resolve(__dirname, '../../web/dist/index.html');
+
+const store = new MindMapStore(dataDir);
+
+function resolveConversationId(requestedId?: string): string {
+  if (requestedId && requestedId.trim()) {
+    return requestedId.trim();
+  }
+  const lastActive = store.getLastActiveConversationId();
+  if (lastActive) return lastActive;
+  const latestFromBrain = findLatestConversationId();
+  if (latestFromBrain) return latestFromBrain;
+  return 'default';
+}
+
+function readAppHtml(): string {
+  if (fs.existsSync(htmlPath)) {
+    return fs.readFileSync(htmlPath, 'utf8');
+  }
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><title>Chat MindMap</title></head>
+<body style="font-family:system-ui,sans-serif;padding:24px;">
+  <h3>Chat MindMap 前端尚未构建</h3>
+  <p>未找到打包文件：<code>${htmlPath}</code></p>
+  <p>请在项目根目录运行 <code>npm run deploy</code>。</p>
+</body>
+</html>`;
+}
+
+function summarizeDoc(doc: MindMapDocument): string {
+  return `思维导图「${doc.title}」已同步（对话 ID: ${doc.conversationId}，共 ${doc.nodes.length} 个节点，版本 v${doc.version}）。`;
+}
+
+const server = new McpServer({
+  name: 'chat-mindmap',
+  version: '1.0.0',
+});
+
+// Register UI Resource
+server.registerResource(
+  'chat-mindmap-ui',
+  APP_URI,
+  {
+    title: 'Chat MindMap UI',
+    description: 'Interactive semantic mind map side-pane app',
+    mimeType: APP_MIME,
+    _meta: {
+      ui: {
+        prefersBorder: false,
+      },
+    },
+  },
+  async () => ({
+    contents: [
+      {
+        uri: APP_URI,
+        mimeType: APP_MIME,
+        text: readAppHtml(),
+      },
+    ],
+  }),
+);
+
+const AUX_PANE_META = {
+  ui: {
+    resourceUri: APP_URI,
+  },
+  'com.google.antigravity/ui': {
+    entrypoints: [{ type: 'aux_pane', title: '思维导图' }],
+  },
+};
+
+const MODEL_AUX_PANE_META = {
+  ui: {
+    resourceUri: APP_URI,
+    visibility: ['model'],
+  },
+  'com.google.antigravity/ui': {
+    entrypoints: [{ type: 'aux_pane', title: '思维导图' }],
+  },
+};
+
+const APP_ONLY_META = {
+  ui: {
+    visibility: ['app'],
+  },
+};
+
+const nodeStatusSchema = z.enum(['question', 'conclusion', 'issue']);
+
+const forkRecordSchema = z.object({
+  conversationId: z.string(),
+  title: z.string(),
+  createdAt: z.string(),
+});
+
+const mindMapNodeSchema = z.object({
+  id: z.string(),
+  parentId: z.string().nullable(),
+  label: z.string(),
+  summary: z.string().optional(),
+  status: nodeStatusSchema.default('question'),
+  starred: z.boolean().optional(),
+  turnRefs: z.array(z.number().int().positive()).optional(),
+  forkedConversations: z.array(forkRecordSchema).optional(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+
+const operationSchema = z.discriminatedUnion('op', [
+  z.object({
+    op: z.literal('add'),
+    id: z.string(),
+    parentId: z.string().nullable().optional(),
+    label: z.string(),
+    summary: z.string().optional(),
+    status: nodeStatusSchema.optional(),
+    starred: z.boolean().optional(),
+    turnRefs: z.array(z.number().int().positive()).optional(),
+  }),
+  z.object({
+    op: z.literal('update'),
+    id: z.string(),
+    label: z.string().optional(),
+    summary: z.string().optional(),
+    status: nodeStatusSchema.optional(),
+    starred: z.boolean().optional(),
+    turnRefs: z.array(z.number().int().positive()).optional(),
+  }),
+  z.object({
+    op: z.literal('move'),
+    id: z.string(),
+    newParentId: z.string(),
+  }),
+  z.object({
+    op: z.literal('delete'),
+    id: z.string(),
+  }),
+]);
+
+// 1. open_mindmap (model & app, aux_pane entrypoint)
+server.registerTool(
+  'open_mindmap',
+  {
+    title: '思维导图',
+    description:
+      '打开或刷新对话思维导图侧边栏面板，返回当前对话的思维导图数据。所有参数均可省略。',
+    inputSchema: {
+      conversationId: z.string().optional().describe('可选，指定对话 ID'),
+      title: z.string().optional().describe('可选，初始化导图标题'),
+    },
+    _meta: AUX_PANE_META,
+  },
+  async ({ conversationId, title }) => {
+    const convId = resolveConversationId(conversationId);
+    const doc = store.getOrCreateMap(convId, title);
+    return {
+      content: [{ type: 'text', text: summarizeDoc(doc) }],
+      structuredContent: {
+        document: doc,
+        maps: store.listMaps(),
+      },
+    };
+  },
+);
+
+// 2. update_mindmap (model, aux_pane auto-refresh)
+server.registerTool(
+  'update_mindmap',
+  {
+    title: '增量更新思维导图',
+    description:
+      '对当前对话的思维导图执行增量操作（add/update/move/delete），自动持久化并刷新侧边栏面板。',
+    inputSchema: {
+      conversationId: z.string().optional().describe('当前对话 ID（可从上下文获取）'),
+      title: z.string().optional().describe('可选，更新导图根主题标题'),
+      operations: z
+        .array(operationSchema)
+        .min(1)
+        .describe('增量操作数组：支持 add / update / move / delete'),
+    },
+    _meta: MODEL_AUX_PANE_META,
+  },
+  async ({ conversationId, title, operations }) => {
+    const convId = resolveConversationId(conversationId);
+    const doc = store.applyOperations(convId, operations as MindMapOperation[], title);
+    return {
+      content: [{ type: 'text', text: summarizeDoc(doc) }],
+      structuredContent: {
+        document: doc,
+        maps: store.listMaps(),
+      },
+    };
+  },
+);
+
+// 3. rebuild_mindmap (model, aux_pane auto-refresh)
+server.registerTool(
+  'rebuild_mindmap',
+  {
+    title: '全量重整思维导图',
+    description: '对整段对话重新归纳并替换整棵思维导图树，自动保留已有节点的分叉记录。',
+    inputSchema: {
+      conversationId: z.string().optional().describe('当前对话 ID'),
+      title: z.string().describe('本次对话的总主题标题（建议 <= 12 字）'),
+      nodes: z
+        .array(
+          z.object({
+            id: z.string(),
+            parentId: z.string().nullable(),
+            label: z.string(),
+            summary: z.string().optional(),
+            status: nodeStatusSchema.optional(),
+            starred: z.boolean().optional(),
+            turnRefs: z.array(z.number().int().positive()).optional(),
+          }),
+        )
+        .min(1)
+        .describe('完整节点列表，必须包含 id 为 "root" 且 parentId 为 null 的根节点'),
+    },
+    _meta: MODEL_AUX_PANE_META,
+  },
+  async ({ conversationId, title, nodes }) => {
+    const convId = resolveConversationId(conversationId);
+    const doc = store.rebuildMap(convId, title, nodes);
+    return {
+      content: [{ type: 'text', text: `已全量重整${summarizeDoc(doc)}` }],
+      structuredContent: {
+        document: doc,
+        maps: store.listMaps(),
+      },
+    };
+  },
+);
+
+// 4. app_get_map (app-only)
+server.registerTool(
+  'app_get_map',
+  {
+    title: 'Get MindMap Document',
+    description: 'Fetch the mind map document for a conversation (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId }) => {
+    const convId = resolveConversationId(conversationId);
+    const doc = store.getOrCreateMap(convId);
+    return {
+      content: [{ type: 'text', text: summarizeDoc(doc) }],
+      structuredContent: {
+        document: doc,
+        maps: store.listMaps(),
+      },
+    };
+  },
+);
+
+// 5. app_save_map (app-only)
+server.registerTool(
+  'app_save_map',
+  {
+    title: 'Save MindMap Document',
+    description: 'Persist user edits to the mind map immediately (app-only).',
+    inputSchema: {
+      document: z.object({
+        conversationId: z.string(),
+        title: z.string(),
+        version: z.number().int().optional(),
+        updatedAt: z.string().optional(),
+        nodes: z.array(mindMapNodeSchema),
+      }),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ document }) => {
+    const now = new Date().toISOString();
+    const docToSave: MindMapDocument = {
+      conversationId: document.conversationId,
+      title: document.title,
+      version: document.version ?? 1,
+      updatedAt: document.updatedAt ?? now,
+      nodes: document.nodes.map((n) => ({
+        ...n,
+        status: n.status ?? 'question',
+        createdAt: n.createdAt ?? now,
+        updatedAt: n.updatedAt ?? now,
+      })),
+    };
+    const saved = store.saveMap(docToSave);
+    return {
+      content: [{ type: 'text', text: summarizeDoc(saved) }],
+      structuredContent: {
+        document: saved,
+        maps: store.listMaps(),
+      },
+    };
+  },
+);
+
+// 6. app_get_turn_detail (app-only)
+server.registerTool(
+  'app_get_turn_detail',
+  {
+    title: 'Get Turn Transcript Detail',
+    description: 'Read local transcript.jsonl to fetch full Q&A turns for a node (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      turnRefs: z.array(z.number().int().positive()).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId, turnRefs }) => {
+    const convId = resolveConversationId(conversationId);
+    const result = getTurnDetails(convId, turnRefs);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Loaded ${result.turns.length} turn(s) out of ${result.totalTurns} for ${convId}.`,
+        },
+      ],
+      structuredContent: {
+        conversationId: convId,
+        ...result,
+      },
+    };
+  },
+);
+
+// 7. app_record_fork (app-only)
+server.registerTool(
+  'app_record_fork',
+  {
+    title: 'Record Forked Conversation',
+    description: 'Attach a forked conversation record to a mind map node (app-only).',
+    inputSchema: {
+      conversationId: z.string(),
+      nodeId: z.string(),
+      fork: forkRecordSchema,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId, nodeId, fork }) => {
+    const saved = store.recordFork(conversationId, nodeId, fork);
+    if (!saved) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `MindMap not found for ${conversationId}` }],
+      };
+    }
+    return {
+      content: [{ type: 'text', text: `Recorded fork ${fork.conversationId} on node ${nodeId}.` }],
+      structuredContent: {
+        document: saved,
+        maps: store.listMaps(),
+      },
+    };
+  },
+);
+
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error('chat-mindmap MCP server fatal error:', err);
+  process.exit(1);
+});

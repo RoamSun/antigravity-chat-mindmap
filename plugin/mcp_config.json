@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "chat-mindmap": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/dist/index.cjs",
+        "--data-dir=${PLUGIN_DATA}",
+        "--html-path=${PLUGIN_ROOT}/web/dist/index.html"
+      ]
+    }
+  }
+}
