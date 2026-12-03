@@ -66,15 +66,16 @@
   - 从侧边栏 `+` 菜单能打开「思维导图」面板；
   - 切换深色/浅色主题时，面板背景与文字颜色实时跟随。
 
-### Step 2：数据持久化 + 本地对话日志解析（状态：代码已写，待联调验证）
-- **已有基础**：`server/src/store.ts`、`server/src/transcript.ts`、`server/src/index.ts` 已实现完整逻辑。
-- **剩余待做**：
-  1. 在 `store.ts` 中补齐：`schemaVersion: 1` 默认写入、`rebuild_mindmap` 前自动保留最近 5 份历史快照（`${PLUGIN_DATA}/history/<id>/`）、以及对 `editedBy === 'user'` / `locked` 节点的覆盖保护。
-  2. 编写一个简短的 Node 烟雾测试脚本（或直接调用 MCP 工具）验证：
-     - `update_mindmap` 的 `add` / `update` / `move` / `delete` 及防环检测、持久化落盘；
-     - `rebuild_mindmap` 保留已有 `forkedConversations`；
-     - `app_get_turn_detail` 对真实 `transcript_full.jsonl` / `transcript.jsonl` 的解析准确性（特别核对 `PLANNER_RESPONSE` 中助手可见回复字段）。
-  2. 根据实测结果微调 `transcript.ts`（如有字段差异）。
+### Step 2：数据持久化 + 本地对话日志解析（状态：✅ 已完成并烟雾测试通过）
+- **已完成**：
+  1. 增强 `server/src/store.ts`：
+     - 默认写入 `schemaVersion: 1`，并在 `normalizeDocument` 中完整保留 `workspacePath`、`parentConversationId`、`tags`、`relations` 及节点扩展字段；
+     - 在 `rebuildMap` 与包含 `delete` 的 `applyOperations` 前自动保存快照至 `${PLUGIN_DATA}/history/<conversation_id>/`（自动清理仅保留最近 5 份）；
+     - 补齐 `locked === true` 与 `editedBy === 'user'` 的防 AI 覆盖保护（保护用户手改标题/星标/分叉记录，被 `rebuild` 遗漏的锁定节点自动重新挂载）。
+  2. 对齐 `server/src/index.ts`：`mindMapNodeSchema` 与 `app_save_map` 透传全部预留扩展字段。
+  3. 完善 `server/src/transcript.ts`：核对真实 `transcript_full.jsonl` / `transcript.jsonl` 格式（`USER_INPUT` 的 `<USER_REQUEST>` 与 `PLANNER_RESPONSE` 的 `content`），补充纯图片轮次的 `[上传图片]` 占位。
+  4. 运行独立烟雾测试全部通过：验证 `add`/`update`/`move`（防循环检测）/`delete`、快照上限 5 份、`locked`/`editedBy` 保护、`rebuildMap` 保留分叉记录，以及本会话真实 `transcript`（12 轮）的精准解析。
+  5. 已重新执行 `npm run build`（`server/dist/index.cjs` 762.8 kB）并部署至 `~/.gemini/config/plugins/chat-mindmap/`。
 - **验收标准**：
   - `update_mindmap` 写入的多层节点正确落盘到 `${PLUGIN_DATA}/maps/*.json` 且侧边栏实时收到推送；
   - `app_get_turn_detail` 准确返回当前对话真实轮次的完整问答原文。

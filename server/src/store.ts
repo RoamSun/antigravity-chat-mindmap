@@ -8,6 +8,9 @@ import type {
   NodeStatus,
 } from './types.js';
 
+export const CURRENT_SCHEMA_VERSION = 1;
+const MAX_HISTORY_SNAPSHOTS = 5;
+
 interface StoreState {
   lastActiveConversationId?: string;
 }
@@ -27,9 +30,14 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+function mergeTurnRefs(existing?: number[], incoming?: number[]): number[] {
+  return Array.from(new Set([...(existing ?? []), ...(incoming ?? [])])).sort((a, b) => a - b);
+}
+
 export function createEmptyDocument(conversationId: string, title = '当前对话'): MindMapDocument {
   const now = nowIso();
   return {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     conversationId,
     title,
     version: 1,
@@ -42,6 +50,7 @@ export function createEmptyDocument(conversationId: string, title = '当前对�
         summary: '对话开始后，AI 会自动在此增量梳理核心话题与结论。',
         status: 'question',
         starred: false,
+        editedBy: 'ai',
         turnRefs: [],
         createdAt: now,
         updatedAt: now,
@@ -52,16 +61,23 @@ export function createEmptyDocument(conversationId: string, title = '当前对�
 
 export class MindMapStore {
   private readonly mapsDir: string;
+  private readonly historyDir: string;
   private readonly statePath: string;
+  private snapshotCounter = 0;
 
   constructor(private readonly dataDir: string) {
     this.mapsDir = path.join(dataDir, 'maps');
+    this.historyDir = path.join(dataDir, 'history');
     this.statePath = path.join(dataDir, 'state.json');
     fs.mkdirSync(this.mapsDir, { recursive: true });
   }
 
   private getMapPath(conversationId: string): string {
     return path.join(this.mapsDir, `${sanitizeId(conversationId)}.json`);
+  }
+
+  private getHistoryDir(conversationId: string): string {
+    return path.join(this.historyDir, sanitizeId(conversationId));
   }
 
   private readState(): StoreState {
@@ -81,6 +97,44 @@ export class MindMapStore {
     } catch {
       // ignore state write errors
     }
+  }
+
+  private saveSnapshot(doc: MindMapDocument, reason: 'rebuild' | 'delete'): void {
+    try {
+      const dir = this.getHistoryDir(doc.conversationId);
+      fs.mkdirSync(dir, { recursive: true });
+      const seq = String(++this.snapshotCounter).padStart(4, '0');
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      const fileName = `${ts}_${seq}_v${doc.version}_${reason}.json`;
+      atomicWriteJson(path.join(dir, fileName), doc);
+
+      // Prune old snapshots beyond MAX_HISTORY_SNAPSHOTS
+      const files = fs
+        .readdirSync(dir)
+        .filter((f) => f.endsWith('.json'))
+        .sort();
+      if (files.length > MAX_HISTORY_SNAPSHOTS) {
+        const toRemove = files.slice(0, files.length - MAX_HISTORY_SNAPSHOTS);
+        for (const oldFile of toRemove) {
+          try {
+            fs.unlinkSync(path.join(dir, oldFile));
+          } catch {
+            // ignore unlink errors
+          }
+        }
+      }
+    } catch {
+      // Snapshot failure should not block primary save
+    }
+  }
+
+  listSnapshots(conversationId: string): string[] {
+    const dir = this.getHistoryDir(conversationId);
+    if (!fs.existsSync(dir)) return [];
+    return fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith('.json'))
+      .sort();
   }
 
   getLastActiveConversationId(): string | undefined {
@@ -120,6 +174,7 @@ export class MindMapStore {
   saveMap(doc: MindMapDocument): MindMapDocument {
     const normalized = this.normalizeDocument({
       ...doc,
+      schemaVersion: doc.schemaVersion ?? CURRENT_SCHEMA_VERSION,
       version: Math.max(1, (doc.version || 0) + 1),
       updatedAt: nowIso(),
     });
@@ -155,15 +210,23 @@ export class MindMapStore {
     title?: string,
   ): MindMapDocument {
     const doc = this.getOrCreateMap(conversationId, title);
+    const hasDelete = operations.some((op) => op.op === 'delete');
+    if (hasDelete) {
+      this.saveSnapshot(doc, 'delete');
+    }
+
     const now = nowIso();
     const nodeMap = new Map<string, MindMapNode>(doc.nodes.map((n) => [n.id, { ...n }]));
 
     if (title && title.trim()) {
-      doc.title = title.trim();
       const root = nodeMap.get('root');
-      if (root) {
-        root.label = title.trim();
-        root.updatedAt = now;
+      const rootProtected = root && (root.locked || root.editedBy === 'user');
+      if (!rootProtected) {
+        doc.title = title.trim();
+        if (root) {
+          root.label = title.trim();
+          root.updatedAt = now;
+        }
       }
     }
 
@@ -171,20 +234,32 @@ export class MindMapStore {
       if (op.op === 'add') {
         const id = op.id.trim();
         if (!id) continue;
+        const existing = nodeMap.get(id);
+        if (existing?.locked) {
+          // Locked node cannot be overwritten by AI
+          continue;
+        }
         const isRoot = id === 'root';
-        let parentId: string | null = isRoot ? null : op.parentId ?? 'root';
+        let parentId: string | null = isRoot ? null : op.parentId ?? existing?.parentId ?? 'root';
         if (!isRoot && parentId && !nodeMap.has(parentId)) {
           parentId = 'root';
         }
-        const existing = nodeMap.get(id);
+        const isUserEdited = existing?.editedBy === 'user';
         const node: MindMapNode = {
+          ...(existing ?? {}),
           id,
           parentId,
-          label: op.label.trim() || existing?.label || id,
-          summary: op.summary !== undefined ? op.summary : existing?.summary,
+          label: isUserEdited ? existing.label : op.label.trim() || existing?.label || id,
+          summary:
+            isUserEdited && existing.summary
+              ? existing.summary
+              : op.summary !== undefined
+                ? op.summary
+                : existing?.summary,
           status: op.status ?? existing?.status ?? 'question',
-          starred: op.starred ?? existing?.starred ?? false,
-          turnRefs: op.turnRefs ?? existing?.turnRefs ?? [],
+          starred: isUserEdited ? Boolean(existing.starred) : op.starred ?? existing?.starred ?? false,
+          editedBy: existing?.editedBy ?? 'ai',
+          turnRefs: mergeTurnRefs(existing?.turnRefs, op.turnRefs),
           forkedConversations: existing?.forkedConversations,
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
@@ -196,15 +271,25 @@ export class MindMapStore {
       } else if (op.op === 'update') {
         const existing = nodeMap.get(op.id);
         if (!existing) continue;
-        if (op.label !== undefined) existing.label = op.label.trim() || existing.label;
-        if (op.summary !== undefined) existing.summary = op.summary;
-        if (op.status !== undefined) existing.status = op.status;
-        if (op.starred !== undefined) existing.starred = op.starred;
+        if (existing.locked) {
+          // Locked node is completely protected from AI updates
+          continue;
+        }
+        const isUserEdited = existing.editedBy === 'user';
+        if (op.label !== undefined && !isUserEdited) {
+          existing.label = op.label.trim() || existing.label;
+        }
+        if (op.summary !== undefined && (!isUserEdited || !existing.summary)) {
+          existing.summary = op.summary;
+        }
+        if (op.status !== undefined) {
+          existing.status = op.status;
+        }
+        if (op.starred !== undefined && !isUserEdited) {
+          existing.starred = op.starred;
+        }
         if (op.turnRefs !== undefined) {
-          const merged = Array.from(new Set([...(existing.turnRefs ?? []), ...op.turnRefs])).sort(
-            (a, b) => a - b,
-          );
-          existing.turnRefs = merged;
+          existing.turnRefs = mergeTurnRefs(existing.turnRefs, op.turnRefs);
         }
         existing.updatedAt = now;
         if (existing.id === 'root') {
@@ -213,13 +298,16 @@ export class MindMapStore {
       } else if (op.op === 'move') {
         if (op.id === 'root') continue;
         const node = nodeMap.get(op.id);
-        if (!node || !nodeMap.has(op.newParentId)) continue;
+        if (!node || node.locked || !nodeMap.has(op.newParentId)) continue;
         if (op.id === op.newParentId) continue;
         if (this.isDescendant(nodeMap, op.newParentId, op.id)) continue;
         node.parentId = op.newParentId;
         node.updatedAt = now;
       } else if (op.op === 'delete') {
         if (op.id === 'root') continue;
+        const target = nodeMap.get(op.id);
+        if (!target || target.locked || target.editedBy === 'user') continue;
+
         const toDelete = new Set<string>([op.id]);
         let changed = true;
         while (changed) {
@@ -231,7 +319,17 @@ export class MindMapStore {
             }
           }
         }
+
+        // Preserve any locked or user-edited descendants by re-attaching them to a surviving parent
+        const fallbackParent =
+          target.parentId && !toDelete.has(target.parentId) ? target.parentId : 'root';
         for (const delId of toDelete) {
+          const candidate = nodeMap.get(delId);
+          if (candidate && (candidate.locked || candidate.editedBy === 'user')) {
+            candidate.parentId = fallbackParent;
+            candidate.updatedAt = now;
+            continue;
+          }
           nodeMap.delete(delId);
         }
       }
@@ -255,46 +353,98 @@ export class MindMapStore {
     }>,
   ): MindMapDocument {
     const existing = this.getMap(conversationId);
+    if (existing) {
+      this.saveSnapshot(existing, 'rebuild');
+    }
+
     const existingById = new Map<string, MindMapNode>(
       (existing?.nodes ?? []).map((n) => [n.id, n]),
     );
     const now = nowIso();
+    const seenIds = new Set<string>();
 
     const nodes: MindMapNode[] = rawNodes.map((n) => {
+      seenIds.add(n.id);
       const prev = existingById.get(n.id);
+      const isLocked = Boolean(prev?.locked);
+      const isUserEdited = prev?.editedBy === 'user';
+
+      if (isLocked && prev) {
+        return {
+          ...prev,
+          parentId: n.id === 'root' ? null : prev.parentId ?? n.parentId ?? 'root',
+          turnRefs: mergeTurnRefs(prev.turnRefs, n.turnRefs),
+          updatedAt: now,
+        };
+      }
+
       return {
         id: n.id,
         parentId: n.id === 'root' ? null : n.parentId ?? 'root',
-        label: n.label.trim() || n.id,
-        summary: n.summary,
-        status: n.status ?? 'question',
-        starred: n.starred ?? prev?.starred ?? false,
-        turnRefs: n.turnRefs ?? [],
+        label: isUserEdited && prev ? prev.label : n.label.trim() || n.id,
+        summary: isUserEdited && prev?.summary ? prev.summary : n.summary,
+        status: n.status ?? prev?.status ?? 'question',
+        starred: isUserEdited && prev ? Boolean(prev.starred) : n.starred ?? prev?.starred ?? false,
+        order: prev?.order,
+        editedBy: prev?.editedBy ?? 'ai',
+        locked: prev?.locked,
+        turnRefs: mergeTurnRefs(prev?.turnRefs, n.turnRefs),
+        fileRefs: prev?.fileRefs,
+        sourceConversationId: prev?.sourceConversationId,
         forkedConversations: prev?.forkedConversations,
         createdAt: prev?.createdAt ?? now,
         updatedAt: now,
       };
     });
 
+    // Re-attach any locked nodes that AI omitted during rebuild
+    for (const prev of existingById.values()) {
+      if (prev.locked && !seenIds.has(prev.id)) {
+        nodes.push({
+          ...prev,
+          parentId: prev.id === 'root' ? null : prev.parentId && seenIds.has(prev.parentId) ? prev.parentId : 'root',
+          updatedAt: now,
+        });
+        seenIds.add(prev.id);
+      }
+    }
+
     if (!nodes.some((n) => n.id === 'root')) {
+      const prevRoot = existingById.get('root');
       nodes.unshift({
         id: 'root',
         parentId: null,
-        label: title.trim() || '当前对话',
-        status: 'question',
-        starred: false,
-        turnRefs: [],
-        createdAt: existing?.nodes.find((n) => n.id === 'root')?.createdAt ?? now,
+        label:
+          prevRoot && (prevRoot.locked || prevRoot.editedBy === 'user')
+            ? prevRoot.label
+            : title.trim() || '当前对话',
+        summary: prevRoot?.summary,
+        status: prevRoot?.status ?? 'question',
+        starred: prevRoot?.starred ?? false,
+        editedBy: prevRoot?.editedBy ?? 'ai',
+        locked: prevRoot?.locked,
+        turnRefs: prevRoot?.turnRefs ?? [],
+        forkedConversations: prevRoot?.forkedConversations,
+        createdAt: prevRoot?.createdAt ?? now,
         updatedAt: now,
       });
     }
 
+    const rootNode = nodes.find((n) => n.id === 'root');
     const doc: MindMapDocument = {
+      schemaVersion: existing?.schemaVersion ?? CURRENT_SCHEMA_VERSION,
       conversationId,
-      title: title.trim() || nodes.find((n) => n.id === 'root')?.label || '当前对话',
+      title:
+        rootNode && (rootNode.locked || rootNode.editedBy === 'user')
+          ? rootNode.label
+          : title.trim() || rootNode?.label || '当前对话',
+      workspacePath: existing?.workspacePath,
+      parentConversationId: existing?.parentConversationId,
+      tags: existing?.tags,
       version: existing?.version ?? 0,
       updatedAt: now,
       nodes,
+      relations: existing?.relations,
     };
     return this.saveMap(doc);
   }
@@ -352,6 +502,7 @@ export class MindMapStore {
         label: doc.title || '当前对话',
         status: 'question',
         starred: false,
+        editedBy: 'ai',
         turnRefs: [],
         createdAt: now,
         updatedAt: now,
@@ -367,12 +518,20 @@ export class MindMapStore {
       }
     }
 
-    return {
+    const result: MindMapDocument = {
+      schemaVersion: doc.schemaVersion ?? CURRENT_SCHEMA_VERSION,
       conversationId: doc.conversationId,
       title: doc.title || byId.get('root')!.label,
       version: doc.version || 1,
       updatedAt: doc.updatedAt || now,
       nodes: Array.from(byId.values()),
     };
+
+    if (doc.workspacePath !== undefined) result.workspacePath = doc.workspacePath;
+    if (doc.parentConversationId !== undefined) result.parentConversationId = doc.parentConversationId;
+    if (doc.tags !== undefined) result.tags = doc.tags;
+    if (doc.relations !== undefined) result.relations = doc.relations;
+
+    return result;
   }
 }

@@ -32,7 +32,11 @@ function cleanUserMessage(raw: string): string {
       .replace(/<USER_REQUEST>/g, '')
       .replace(/<\/USER_REQUEST>/g, '');
   }
-  return text.trim();
+  const cleaned = text.trim();
+  if (!cleaned && /uploaded \d+ image/i.test(raw)) {
+    return '[上传图片]';
+  }
+  return cleaned;
 }
 
 function extractAssistantText(entry: TranscriptEntry): string {

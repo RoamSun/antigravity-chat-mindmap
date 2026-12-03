@@ -125,6 +125,12 @@ const forkRecordSchema = z.object({
   createdAt: z.string(),
 });
 
+const nodeRelationSchema = z.object({
+  fromId: z.string(),
+  toId: z.string(),
+  label: z.string().optional(),
+});
+
 const mindMapNodeSchema = z.object({
   id: z.string(),
   parentId: z.string().nullable(),
@@ -132,7 +138,12 @@ const mindMapNodeSchema = z.object({
   summary: z.string().optional(),
   status: nodeStatusSchema.default('question'),
   starred: z.boolean().optional(),
+  order: z.number().optional(),
+  editedBy: z.enum(['ai', 'user']).optional(),
+  locked: z.boolean().optional(),
   turnRefs: z.array(z.number().int().positive()).optional(),
+  fileRefs: z.array(z.string()).optional(),
+  sourceConversationId: z.string().optional(),
   forkedConversations: z.array(forkRecordSchema).optional(),
   createdAt: z.string().optional(),
   updatedAt: z.string().optional(),
@@ -296,11 +307,16 @@ server.registerTool(
     description: 'Persist user edits to the mind map immediately (app-only).',
     inputSchema: {
       document: z.object({
+        schemaVersion: z.number().int().optional(),
         conversationId: z.string(),
         title: z.string(),
+        workspacePath: z.string().optional(),
+        parentConversationId: z.string().optional(),
+        tags: z.array(z.string()).optional(),
         version: z.number().int().optional(),
         updatedAt: z.string().optional(),
         nodes: z.array(mindMapNodeSchema),
+        relations: z.array(nodeRelationSchema).optional(),
       }),
     },
     _meta: APP_ONLY_META,
@@ -308,8 +324,12 @@ server.registerTool(
   async ({ document }) => {
     const now = new Date().toISOString();
     const docToSave: MindMapDocument = {
+      schemaVersion: document.schemaVersion,
       conversationId: document.conversationId,
       title: document.title,
+      workspacePath: document.workspacePath,
+      parentConversationId: document.parentConversationId,
+      tags: document.tags,
       version: document.version ?? 1,
       updatedAt: document.updatedAt ?? now,
       nodes: document.nodes.map((n) => ({
@@ -318,6 +338,7 @@ server.registerTool(
         createdAt: n.createdAt ?? now,
         updatedAt: n.updatedAt ?? now,
       })),
+      relations: document.relations,
     };
     const saved = store.saveMap(docToSave);
     return {
