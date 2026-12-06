@@ -49,8 +49,8 @@
 | 前端基础 | `web/src/utils/tree.ts` | ✅ 已完成 | 树索引、祖先路径、防循环检测、搜索与过滤集合计算、子树删除 |
 | 前端基础 | `web/src/utils/export.ts` | ✅ 已完成 | Markdown / SVG / PNG（2x 高清）导出工具 |
 | 前端样式 | `web/src/styles.css` | ✅ 已完成 | 适配 350–550px 侧边栏与 Antigravity 深浅主题变量 |
-| 前端入口 | `web/src/main.tsx`, `web/src/App.tsx` | ✅ Step 1 已完成 | 已完成主题同步最小占位页，Step 3–5 升级为完整应用 |
-| 前端组件 | `web/src/components/*.tsx` | ⏳ 待创建 | `MindMapCanvas.tsx`、`OutlineView.tsx`、`DetailDrawer.tsx`、`Toolbar.tsx` |
+| 前端入口 | `web/src/main.tsx`, `web/src/App.tsx` | ✅ Step 3 已完成 | 已集成双视图切换、历史导图切换器、增量跟随、原文加载与引用/分叉闭环 |
+| 前端组件 | `web/src/components/*.tsx` | ✅ Step 3 已完成 | 已创建 `MindMapCanvas.tsx`、`OutlineView.tsx`、`DetailDrawer.tsx`、`MarkdownText.tsx`（`Toolbar.tsx` 留待 Step 5） |
 
 ---
 
@@ -80,12 +80,12 @@
   - `update_mindmap` 写入的多层节点正确落盘到 `${PLUGIN_DATA}/maps/*.json` 且侧边栏实时收到推送；
   - `app_get_turn_detail` 准确返回当前对话真实轮次的完整问答原文。
 
-### Step 3：双视图渲染 + 核心交互闭环（状态：待开发）
-- **待做内容**：
-  1. `web/src/components/MindMapCanvas.tsx`：D3 树布局、SVG 曲线连线、滚轮缩放、拖拽平移、节点折叠/展开、一键居中（Fit to View）、状态图标、星标与分叉标记，以及最新增量更新节点高亮（脉冲/NEW 徽标与可选跟随）。
-  2. `web/src/components/OutlineView.tsx`：窄屏紧凑垂直折叠大纲视图。
-  3. `web/src/components/DetailDrawer.tsx`：底部详情抽屉（路径面包屑、摘要、延迟调用 `app_get_turn_detail` 渲染完整问答原文、顶部「引用续聊」`app.updateModelContext` 与「分叉新对话」`app.sendMessage(target: "new")` + `app_record_fork`）。
-  4. 更新 `web/src/App.tsx` 集成双视图切换、顶部历史导图下拉切换器（`listMaps()`）与详情抽屉，构建并重新部署。
+### Step 3：双视图渲染 + 核心交互闭环（状态：✅ 已完成并验收通过）
+- **已完成**：
+  1. 创建 `web/src/components/MindMapCanvas.tsx`：基于 `d3-hierarchy` 与原生 SVG 实现横向思维导图，支持滚轮缩放、拖拽平移、节点折叠/展开（显示隐藏子数）、一键居中适配（Fit to View）、状态色条、星标/分叉角标、新增/变更节点脉冲高亮与 `NEW` 徽标、以及自动居中聚焦到最新节点。
+  2. 创建 `web/src/components/OutlineView.tsx`：适配 350–550px 窄侧边栏的紧凑垂直折叠大纲视图（含层级缩进、状态色点、两行摘要、星标、分叉数与 `NEW` 徽标）。
+  3. 创建 `web/src/components/DetailDrawer.tsx` 与 `web/src/components/MarkdownText.tsx`：底部详情抽屉（支持顶部把手上下拖拽调整高度、高度展开/收起、可点击路径面包屑、摘要、延迟调用 `app_get_turn_detail` 渲染真实问答原文并接入零依赖 Markdown 排版渲染、受能力门控的「引用续聊」`app.updateModelContext` 与「分叉新对话」`app.sendMessage(target: "new")` + `app_record_fork`）。
+  4. 升级 `web/src/App.tsx` 与 `web/src/styles.css`：集成双视图切换、无边框自定义主题历史导图浮层切换器（替代原生 `<select>`）、增量版本差异对比、自动跟随开关、问答原文缓存与 Toast 提示；验收期间修复了画布节点 `setPointerCapture` 点击拦截并完成构建（`web/dist/index.html` 736.88 kB）与热部署。
 - **验收标准**：
   - 导图画布与大纲视图流畅切换，增量更新节点有直观视觉反馈，顶部可快速切换历史会话导图；
   - 点击节点在底部抽屉看到真实问答原文；
