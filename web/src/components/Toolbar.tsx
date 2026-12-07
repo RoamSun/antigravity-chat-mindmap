@@ -8,11 +8,13 @@ import {
   FileImage,
   FileText,
   Filter,
+  FolderKanban,
   GitBranch,
   History,
   Image as ImageIcon,
   Layers,
   ListTree,
+  MessageSquare,
   Plus,
   Redo2,
   RefreshCw,
@@ -23,11 +25,34 @@ import {
   X,
 } from 'lucide-react';
 import type { HostCapabilitiesState } from './DetailDrawer';
-import type { HistoryState, MapSummary, MindMapDocument, StatusFilter, ViewMode } from '../types';
+import type {
+  HistoryState,
+  MapSummary,
+  MindMapDocument,
+  ScopeMode,
+  StatusFilter,
+  ViewMode,
+  WorkspaceMapResult,
+} from '../types';
 
 export type AiActionType = 'sync' | 'rebuild' | 'backfill';
 
 interface ToolbarProps {
+  scopeMode: ScopeMode;
+  onScopeModeChange: (mode: ScopeMode) => void;
+  workspaceData: WorkspaceMapResult | null;
+  selectedWorkspacePath: string;
+  onSelectWorkspacePath: (wsPath: string) => void;
+  includedSessionIds: string[] | null;
+  onToggleSessionIncluded: (conversationId: string) => void;
+  onSelectAllSessions: (ids: string[] | null) => void;
+  selectedTags: string[];
+  onToggleWorkspaceTag: (tag: string) => void;
+  includeUncategorized: boolean;
+  onToggleIncludeUncategorized: () => void;
+  onAssignUncategorizedToWorkspace: () => void;
+  uncategorizedCount: number;
+
   viewMode: ViewMode;
   onViewModeChange: (mode: ViewMode) => void;
   autoFollow: boolean;
@@ -96,6 +121,20 @@ const STATUS_PILLS: Array<{ value: StatusFilter; label: string }> = [
  * 顶部工具栏：集成视图切换、AI 同步/重整、历史导图切换、搜索过滤、新增节点与多格式导出。
  */
 export default function Toolbar({
+  scopeMode,
+  onScopeModeChange,
+  workspaceData,
+  selectedWorkspacePath,
+  onSelectWorkspacePath,
+  includedSessionIds,
+  onToggleSessionIncluded,
+  onSelectAllSessions,
+  selectedTags,
+  onToggleWorkspaceTag,
+  includeUncategorized,
+  onToggleIncludeUncategorized,
+  onAssignUncategorizedToWorkspace,
+  uncategorizedCount,
   viewMode,
   onViewModeChange,
   autoFollow,
@@ -133,18 +172,23 @@ export default function Toolbar({
   onExportPng,
 }: ToolbarProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [wsFilterOpen, setWsFilterOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
 
   const switcherRef = useRef<HTMLDivElement | null>(null);
+  const wsFilterRef = useRef<HTMLDivElement | null>(null);
   const exportRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!switcherOpen && !exportOpen) return;
+    if (!switcherOpen && !wsFilterOpen && !exportOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (switcherOpen && switcherRef.current && !switcherRef.current.contains(target)) {
         setSwitcherOpen(false);
+      }
+      if (wsFilterOpen && wsFilterRef.current && !wsFilterRef.current.contains(target)) {
+        setWsFilterOpen(false);
       }
       if (exportOpen && exportRef.current && !exportRef.current.contains(target)) {
         setExportOpen(false);
@@ -153,6 +197,7 @@ export default function Toolbar({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSwitcherOpen(false);
+        setWsFilterOpen(false);
         setExportOpen(false);
       }
     };
@@ -162,8 +207,9 @@ export default function Toolbar({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [switcherOpen, exportOpen]);
+  }, [switcherOpen, wsFilterOpen, exportOpen]);
 
+  const isWorkspace = scopeMode === 'workspace';
   const canSendAiMessage = connState === 'standalone' || capabilities.message;
   const aiBusy = Boolean(aiActionPending);
   const activeFilterCount = (statusFilter !== 'all' ? 1 : 0) + (onlyStarred ? 1 : 0);
@@ -171,66 +217,94 @@ export default function Toolbar({
 
   return (
     <div className="toolbar">
-      {/* 第 1 行：视图切换 + 同步 / 重整 / 跟随 / 刷新 */}
-      <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
-        <div className="segmented" role="tablist" aria-label="视图切换">
-          <button
-            type="button"
-            className={viewMode === 'canvas' ? 'active' : ''}
-            onClick={() => onViewModeChange('canvas')}
-          >
-            <GitBranch size={13} />
-            <span>导图</span>
-          </button>
-          <button
-            type="button"
-            className={viewMode === 'outline' ? 'active' : ''}
-            onClick={() => onViewModeChange('outline')}
-          >
-            <ListTree size={13} />
-            <span>大纲</span>
-          </button>
+      {/* 第 1 行：视角切换（单会话/工作区）+ 视图切换（导图/大纲）+ 右侧操作 */}
+      <div className="toolbar-row" style={{ justifyContent: 'space-between', gap: 4 }}>
+        <div className="toolbar-left-switches">
+          <div className="segmented" role="tablist" aria-label="范围视角切换">
+            <button
+              type="button"
+              className={!isWorkspace ? 'active' : ''}
+              onClick={() => onScopeModeChange('session')}
+              title="查看当前单会话思维导图"
+            >
+              <MessageSquare size={12} />
+              <span>会话</span>
+            </button>
+            <button
+              type="button"
+              className={isWorkspace ? 'active' : ''}
+              onClick={() => onScopeModeChange('workspace')}
+              disabled={connState !== 'standalone' && !capabilities.serverTools}
+              title="聚合查看整个工作空间下的跨会话总图"
+            >
+              <FolderKanban size={12} />
+              <span>工作区</span>
+            </button>
+          </div>
+
+          <div className="segmented" role="tablist" aria-label="视图切换">
+            <button
+              type="button"
+              className={viewMode === 'canvas' ? 'active' : ''}
+              onClick={() => onViewModeChange('canvas')}
+              title="横向导图画布"
+            >
+              <GitBranch size={12} />
+            </button>
+            <button
+              type="button"
+              className={viewMode === 'outline' ? 'active' : ''}
+              onClick={() => onViewModeChange('outline')}
+              title="垂直大纲视图"
+            >
+              <ListTree size={12} />
+            </button>
+          </div>
         </div>
 
         <div className="toolbar-actions">
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onSyncClick}
-            disabled={aiBusy || !canSendAiMessage}
-            title={
-              canSendAiMessage
-                ? '一键同步：让 AI 增量补齐当前对话遗漏节点'
-                : '当前宿主不支持向对话发送消息'
-            }
-          >
-            <Sparkles size={12} className={aiActionPending === 'sync' ? 'spin' : undefined} />
-            <span>{aiActionPending === 'sync' ? '同步中' : '同步'}</span>
-          </button>
+          {!isWorkspace && (
+            <>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onSyncClick}
+                disabled={aiBusy || !canSendAiMessage}
+                title={
+                  canSendAiMessage
+                    ? '一键同步：让 AI 增量补齐当前对话遗漏节点'
+                    : '当前宿主不支持向对话发送消息'
+                }
+              >
+                <Sparkles size={12} className={aiActionPending === 'sync' ? 'spin' : undefined} />
+                <span>{aiActionPending === 'sync' ? '同步中' : '同步'}</span>
+              </button>
 
-          <button
-            ref={rebuildBtnRef}
-            type="button"
-            className={`icon-btn${confirmRebuild ? ' confirm-warning' : ''}`}
-            onClick={onRebuildClick}
-            disabled={aiBusy || !canSendAiMessage}
-            title={
-              !canSendAiMessage
-                ? '当前宿主不支持向对话发送消息'
-                : confirmRebuild
-                  ? '再次点击确认执行全量重整（服务端会自动保留历史快照）'
-                  : '全量重整：让 AI 重新归纳整棵思维导图结构'
-            }
-          >
-            <Layers size={12} className={aiActionPending === 'rebuild' ? 'spin' : undefined} />
-            <span>
-              {aiActionPending === 'rebuild'
-                ? '重整中'
-                : confirmRebuild
-                  ? '确认重整?'
-                  : '重整'}
-            </span>
-          </button>
+              <button
+                ref={rebuildBtnRef}
+                type="button"
+                className={`icon-btn${confirmRebuild ? ' confirm-warning' : ''}`}
+                onClick={onRebuildClick}
+                disabled={aiBusy || !canSendAiMessage}
+                title={
+                  !canSendAiMessage
+                    ? '当前宿主不支持向对话发送消息'
+                    : confirmRebuild
+                      ? '再次点击确认执行全量重整（服务端会自动保留历史快照）'
+                      : '全量重整：让 AI 重新归纳整棵思维导图结构'
+                }
+              >
+                <Layers size={12} className={aiActionPending === 'rebuild' ? 'spin' : undefined} />
+                <span>
+                  {aiActionPending === 'rebuild'
+                    ? '重整中'
+                    : confirmRebuild
+                      ? '确认?'
+                      : '重整'}
+                </span>
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -261,94 +335,247 @@ export default function Toolbar({
         </div>
       </div>
 
-      {/* 第 2 行：历史导图切换器 */}
-      <div className="map-switcher-wrap" ref={switcherRef}>
-        <button
-          type="button"
-          className={`map-switcher-trigger${switcherOpen ? ' open' : ''}`}
-          aria-haspopup="listbox"
-          aria-expanded={switcherOpen}
-          aria-label="切换历史对话导图"
-          disabled={!doc || (connState !== 'standalone' && !capabilities.serverTools)}
-          onClick={() => setSwitcherOpen((v) => !v)}
-        >
-          <span className="map-switcher-title">
-            {doc ? doc.title : '等待加载导图...'}
-          </span>
-          {doc && (
-            <span className="map-switcher-meta">
-              {doc.nodes.length} 节点 · v{doc.version}
+      {/* 第 2 行：会话切换器 或 工作空间筛选器 */}
+      {!isWorkspace ? (
+        <div className="map-switcher-wrap" ref={switcherRef}>
+          <button
+            type="button"
+            className={`map-switcher-trigger${switcherOpen ? ' open' : ''}`}
+            aria-haspopup="listbox"
+            aria-expanded={switcherOpen}
+            aria-label="切换历史对话导图"
+            disabled={!doc || (connState !== 'standalone' && !capabilities.serverTools)}
+            onClick={() => setSwitcherOpen((v) => !v)}
+          >
+            <span className="map-switcher-title">
+              {doc ? doc.title : '等待加载导图...'}
             </span>
-          )}
-          <ChevronDown
-            size={14}
-            className={`map-switcher-chevron${switcherOpen ? ' open' : ''}`}
-          />
-        </button>
-
-        {switcherOpen && (
-          <div className="map-switcher-menu" role="listbox" aria-label="历史导图列表">
-            <div className="map-switcher-header">
-              历史导图（{mapOptions.length}）
-            </div>
-            <div className="map-switcher-list">
-              {mapOptions.map((item) => {
-                const isActive = item.conversationId === doc?.conversationId;
-                const timeStr = formatMapTime(item.updatedAt);
-                return (
-                  <button
-                    key={item.conversationId}
-                    type="button"
-                    role="option"
-                    aria-selected={isActive}
-                    className={`map-switcher-item${isActive ? ' active' : ''}`}
-                    onClick={() => {
-                      setSwitcherOpen(false);
-                      if (!isActive) {
-                        onSelectMap(item.conversationId);
-                      }
-                    }}
-                  >
-                    <div className="map-switcher-item-main">
-                      <span className="map-switcher-item-title">{item.title}</span>
-                      <span className="map-switcher-item-sub">
-                        {item.nodeCount} 节点{timeStr ? ` · ${timeStr}` : ''}
-                      </span>
-                    </div>
-                    {isActive && (
-                      <Check
-                        size={14}
-                        style={{ color: 'var(--mm-accent)', flexShrink: 0 }}
-                      />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-            {mapOptions.length <= 1 && (
-              <div className="map-switcher-foot">
-                在其他对话打开导图后可在此快速切换
-              </div>
+            {doc && (
+              <span className="map-switcher-meta">
+                {doc.nodes.length} 节点 · v{doc.version}
+              </span>
             )}
-            <div className="map-switcher-actions">
-              <button
-                type="button"
-                className="map-switcher-action-btn"
-                disabled={aiBusy || !canSendAiMessage}
-                onClick={() => {
-                  setSwitcherOpen(false);
-                  onBackfillClick();
-                }}
-              >
-                <History size={13} className={aiActionPending === 'backfill' ? 'spin' : undefined} />
-                <span>
-                  {aiActionPending === 'backfill' ? '正在回溯补图...' : '为左侧当前对话回溯补图'}
-                </span>
-              </button>
+            <ChevronDown
+              size={14}
+              className={`map-switcher-chevron${switcherOpen ? ' open' : ''}`}
+            />
+          </button>
+
+          {switcherOpen && (
+            <div className="map-switcher-menu" role="listbox" aria-label="历史导图列表">
+              <div className="map-switcher-header">
+                历史导图（{mapOptions.length}）
+              </div>
+              <div className="map-switcher-list">
+                {mapOptions.map((item) => {
+                  const isActive = item.conversationId === doc?.conversationId;
+                  const timeStr = formatMapTime(item.updatedAt);
+                  return (
+                    <button
+                      key={item.conversationId}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      className={`map-switcher-item${isActive ? ' active' : ''}`}
+                      onClick={() => {
+                        setSwitcherOpen(false);
+                        if (!isActive) {
+                          onSelectMap(item.conversationId);
+                        }
+                      }}
+                    >
+                      <div className="map-switcher-item-main">
+                        <span className="map-switcher-item-title">{item.title}</span>
+                        <span className="map-switcher-item-sub">
+                          {item.nodeCount} 节点{timeStr ? ` · ${timeStr}` : ''}
+                          {item.tags?.length ? ` · #${item.tags[0]}` : ''}
+                        </span>
+                      </div>
+                      {isActive && (
+                        <Check
+                          size={14}
+                          style={{ color: 'var(--mm-accent)', flexShrink: 0 }}
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              {mapOptions.length <= 1 && (
+                <div className="map-switcher-foot">
+                  在其他对话打开导图后可在此快速切换
+                </div>
+              )}
+              <div className="map-switcher-actions">
+                <button
+                  type="button"
+                  className="map-switcher-action-btn"
+                  disabled={aiBusy || !canSendAiMessage}
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    onBackfillClick();
+                  }}
+                >
+                  <History size={13} className={aiActionPending === 'backfill' ? 'spin' : undefined} />
+                  <span>
+                    {aiActionPending === 'backfill' ? '正在回溯补图...' : '为左侧当前对话回溯补图'}
+                  </span>
+                </button>
+              </div>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      ) : (
+        <div className="map-switcher-wrap" ref={wsFilterRef}>
+          <button
+            type="button"
+            className={`map-switcher-trigger${wsFilterOpen ? ' open' : ''}`}
+            aria-haspopup="dialog"
+            aria-expanded={wsFilterOpen}
+            aria-label="筛选工作空间与会话"
+            onClick={() => setWsFilterOpen((v) => !v)}
+          >
+            <span className="map-switcher-title">
+              工作区：{workspaceData?.workspaceLabel || '全部工作空间'}
+            </span>
+            <span className="map-switcher-meta">
+              {workspaceData
+                ? `${workspaceData.includedSessions}/${workspaceData.totalSessions} 会话 · ${Math.max(0, workspaceData.document.nodes.length - 1)} 节点`
+                : '加载中...'}
+            </span>
+            <ChevronDown
+              size={14}
+              className={`map-switcher-chevron${wsFilterOpen ? ' open' : ''}`}
+            />
+          </button>
+
+          {wsFilterOpen && workspaceData && (
+            <div className="map-switcher-menu ws-filter-menu" role="dialog" aria-label="工作空间筛选">
+              {workspaceData.availableWorkspaces.length > 0 && (
+                <div className="ws-filter-section">
+                  <div className="ws-filter-label">切换工作空间</div>
+                  <select
+                    className="ws-select"
+                    value={selectedWorkspacePath || workspaceData.workspacePath || '__ALL__'}
+                    onChange={(e) => onSelectWorkspacePath(e.target.value)}
+                  >
+                    {workspaceData.availableWorkspaces.map((ws) => (
+                      <option key={ws} value={ws}>
+                        {ws}
+                      </option>
+                    ))}
+                    <option value="__ALL__">全部工作空间</option>
+                  </select>
+                </div>
+              )}
+
+              {workspaceData.allTags.length > 0 && (
+                <div className="ws-filter-section">
+                  <div className="ws-filter-label">按标签筛选</div>
+                  <div className="ws-tag-list">
+                    {workspaceData.allTags.map((tag) => {
+                      const active = selectedTags.includes(tag);
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          className={`pill${active ? ' active' : ''}`}
+                          onClick={() => onToggleWorkspaceTag(tag)}
+                        >
+                          #{tag}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="ws-filter-section">
+                <div className="ws-filter-header-row">
+                  <span className="ws-filter-label">
+                    包含会话（{workspaceData.includedSessions}/{workspaceData.sessions.length}）
+                  </span>
+                  <div className="ws-filter-quick-actions">
+                    <button
+                      type="button"
+                      className="filter-reset-link"
+                      onClick={() => onSelectAllSessions(null)}
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      className="filter-reset-link"
+                      onClick={() =>
+                        onSelectAllSessions(
+                          workspaceData.sessions
+                            .filter((s) => (s.issueCount ?? 0) > 0)
+                            .map((s) => s.conversationId),
+                        )
+                      }
+                    >
+                      仅含待解决
+                    </button>
+                  </div>
+                </div>
+
+                <div className="map-switcher-list ws-session-list">
+                  {workspaceData.sessions.map((s) => {
+                    const checked =
+                      includedSessionIds === null ||
+                      includedSessionIds.includes(s.conversationId);
+                    return (
+                      <label key={s.conversationId} className="ws-session-item">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => onToggleSessionIncluded(s.conversationId)}
+                        />
+                        <div className="map-switcher-item-main">
+                          <span className="map-switcher-item-title">
+                            {s.title}
+                            {s.parentConversationId ? ' (分叉)' : ''}
+                          </span>
+                          <span className="map-switcher-item-sub">
+                            {s.nodeCount} 节点
+                            {(s.issueCount ?? 0) > 0 ? ` · ${s.issueCount} 待解决` : ''}
+                            {!s.workspacePath ? ' · 未归类' : ''}
+                          </span>
+                        </div>
+                      </label>
+                    );
+                  })}
+                  {workspaceData.sessions.length === 0 && (
+                    <div className="map-switcher-foot">当前工作空间暂无会话导图</div>
+                  )}
+                </div>
+              </div>
+
+              <div className="ws-filter-footer">
+                <label className="ws-uncategorized-toggle">
+                  <input
+                    type="checkbox"
+                    checked={includeUncategorized}
+                    onChange={onToggleIncludeUncategorized}
+                  />
+                  <span>包含未归类历史会话（{uncategorizedCount}）</span>
+                </label>
+                {uncategorizedCount > 0 &&
+                  (selectedWorkspacePath || workspaceData.workspacePath) &&
+                  selectedWorkspacePath !== '__ALL__' && (
+                    <button
+                      type="button"
+                      className="filter-reset-link"
+                      onClick={onAssignUncategorizedToWorkspace}
+                    >
+                      一键归类到此工作区
+                    </button>
+                  )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 第 3 行：搜索框 + 筛选 + 新增节点 + 导出 */}
       <div className="toolbar-row">
@@ -379,12 +606,14 @@ export default function Toolbar({
           type="button"
           className="icon-btn icon-only"
           onClick={onUndo}
-          disabled={!doc || historyBusy || !historyState.canUndo}
+          disabled={isWorkspace || !doc || historyBusy || !historyState.canUndo}
           aria-label="返回前一步"
           title={
-            historyState.canUndo
-              ? `返回前一步 / 撤销 (Ctrl+Z)，可撤销 ${historyState.undoCount} 步`
-              : '暂无可撤销的改动'
+            isWorkspace
+              ? '工作空间聚合视图为只读总览'
+              : historyState.canUndo
+                ? `返回前一步 / 撤销 (Ctrl+Z)，可撤销 ${historyState.undoCount} 步`
+                : '暂无可撤销的改动'
           }
         >
           <Undo2 size={13} />
@@ -394,12 +623,14 @@ export default function Toolbar({
           type="button"
           className="icon-btn icon-only"
           onClick={onRedo}
-          disabled={!doc || historyBusy || !historyState.canRedo}
+          disabled={isWorkspace || !doc || historyBusy || !historyState.canRedo}
           aria-label="返回后一步"
           title={
-            historyState.canRedo
-              ? `返回后一步 / 重做 (Ctrl+Y / Ctrl+Shift+Z)，可重做 ${historyState.redoCount} 步`
-              : '暂无可重做的改动'
+            isWorkspace
+              ? '工作空间聚合视图为只读总览'
+              : historyState.canRedo
+                ? `返回后一步 / 重做 (Ctrl+Y / Ctrl+Shift+Z)，可重做 ${historyState.redoCount} 步`
+                : '暂无可重做的改动'
           }
         >
           <Redo2 size={13} />
@@ -421,9 +652,13 @@ export default function Toolbar({
           type="button"
           className="icon-btn icon-only"
           onClick={onAddNode}
-          disabled={!doc}
+          disabled={isWorkspace || !doc}
           aria-label="新增子节点"
-          title="在当前选中节点（默认根节点）下新增节点"
+          title={
+            isWorkspace
+              ? '工作空间聚合视图不支持直接新增节点'
+              : '在当前选中节点（默认根节点）下新增节点'
+          }
         >
           <Plus size={14} />
         </button>

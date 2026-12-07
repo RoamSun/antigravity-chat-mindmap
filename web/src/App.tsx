@@ -20,9 +20,11 @@ import type {
   MapSummary,
   MindMapDocument,
   MindMapNode,
+  ScopeMode,
   StatusFilter,
   TranscriptMeta,
   ViewMode,
+  WorkspaceMapResult,
 } from './types';
 import { MOCK_DOCUMENT, MOCK_TURNS } from './mockData';
 import {
@@ -66,6 +68,8 @@ const EMPTY_HISTORY_STATE: HistoryState = {
   undoCount: 0,
   redoCount: 0,
 };
+
+const EMPTY_ID_SET = new Set<string>();
 
 function extractPayload(result: unknown): ToolPayload | null {
   if (!result || typeof result !== 'object') return null;
@@ -125,6 +129,24 @@ export default function App() {
   const [transcriptMeta, setTranscriptMeta] = useState<TranscriptMeta | null>(null);
   const [resolvedBy, setResolvedBy] = useState<MapResolveSource | null>(null);
   const [dismissedFallbackBanner, setDismissedFallbackBanner] = useState<boolean>(false);
+  const [scopeMode, setScopeMode] = useState<ScopeMode>('session');
+  const scopeModeRef = useRef<ScopeMode>('session');
+  scopeModeRef.current = scopeMode;
+  const loadWorkspaceMapRef = useRef<
+    ((overrides?: {
+      workspacePath?: string;
+      includedConversationIds?: string[] | null;
+      tags?: string[];
+      includeUncategorized?: boolean;
+      preserveCollapsed?: boolean;
+      silent?: boolean;
+    }) => Promise<void>) | null
+  >(null);
+  const [workspaceData, setWorkspaceData] = useState<WorkspaceMapResult | null>(null);
+  const [selectedWorkspacePath, setSelectedWorkspacePath] = useState<string>('');
+  const [includedSessionIds, setIncludedSessionIds] = useState<string[] | null>(null);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [includeUncategorized, setIncludeUncategorized] = useState<boolean>(true);
   const [viewMode, setViewMode] = useState<ViewMode>('canvas');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [autoEditToken, setAutoEditToken] = useState<number>(0);
@@ -197,23 +219,28 @@ export default function App() {
     }, 2800);
   }, []);
 
-  const applyIncomingDocument = useCallback((incoming: MindMapDocument) => {
-    const prev = prevDocRef.current;
-    prevDocRef.current = incoming;
-    setDoc(incoming);
+  const applyIncomingDocument = useCallback(
+    (incoming: MindMapDocument, options?: { silent?: boolean }) => {
+      const prev = prevDocRef.current;
+      prevDocRef.current = incoming;
+      setDoc(incoming);
 
-    // 新会话或非增量版本不触发脉冲差异对比
-    if (!prev || prev.conversationId !== incoming.conversationId) {
-      setNewNodeIds(new Set());
-      setUpdatedNodeIds(new Set());
-      setSelectedNodeId(null);
-      setCollapsedIds(new Set());
-      setConfirmRebuild(false);
-      setSearchQuery('');
-      setStatusFilter('all');
-      setOnlyStarred(false);
-      return;
-    }
+      if (options?.silent) {
+        return;
+      }
+
+      // 新会话或非增量版本不触发脉冲差异对比
+      if (!prev || prev.conversationId !== incoming.conversationId) {
+        setNewNodeIds(new Set());
+        setUpdatedNodeIds(new Set());
+        setSelectedNodeId(null);
+        setCollapsedIds(new Set());
+        setConfirmRebuild(false);
+        setSearchQuery('');
+        setStatusFilter('all');
+        setOnlyStarred(false);
+        return;
+      }
 
     if (prev.version === incoming.version) {
       return;
@@ -307,8 +334,9 @@ export default function App() {
           setDismissedFallbackBanner(false);
         }
       }
+      const inWorkspace = scopeModeRef.current === 'workspace';
       if (payload?.document) {
-        applyIncomingDocument(payload.document);
+        applyIncomingDocument(payload.document, { silent: inWorkspace });
         if (aiActionPendingRef.current) {
           setAiActionPending(null);
           if (aiPendingTimerRef.current !== null) {
@@ -320,6 +348,9 @@ export default function App() {
       }
       if (payload?.maps) {
         setMaps(payload.maps);
+      }
+      if (inWorkspace && (payload?.document || payload?.maps)) {
+        void loadWorkspaceMapRef.current?.({ preserveCollapsed: true, silent: true });
       }
     };
 
@@ -384,9 +415,9 @@ export default function App() {
   }, [applyHostContext, applyIncomingDocument, showToast]);
 
   const loadMapById = useCallback(
-    async (targetConversationId?: string) => {
+    async (targetConversationId?: string): Promise<MindMapDocument | null> => {
       const mcpApp = appRef.current;
-      if (!mcpApp || !capabilities.serverTools) return;
+      if (!mcpApp || !capabilities.serverTools) return null;
       setLoading(true);
       try {
         const result = await mcpApp.callServerTool({
@@ -406,14 +437,17 @@ export default function App() {
             setDismissedFallbackBanner(false);
           }
         }
-        if (payload?.document) {
-          applyIncomingDocument(payload.document);
-        }
         if (payload?.maps) {
           setMaps(payload.maps);
         }
+        if (payload?.document) {
+          applyIncomingDocument(payload.document);
+          return payload.document;
+        }
+        return null;
       } catch (err) {
         showToast(`同步导图失败：${err instanceof Error ? err.message : String(err)}`);
+        return null;
       } finally {
         setLoading(false);
       }
@@ -792,9 +826,258 @@ export default function App() {
     [doc, historyBusy, connState, capabilities.serverTools, selectedNodeId, showToast],
   );
 
+  const loadWorkspaceMap = useCallback(
+    async (overrides?: {
+      workspacePath?: string;
+      includedConversationIds?: string[] | null;
+      tags?: string[];
+      includeUncategorized?: boolean;
+      preserveCollapsed?: boolean;
+      silent?: boolean;
+    }) => {
+      const targetWs = overrides?.workspacePath !== undefined ? overrides.workspacePath : selectedWorkspacePath;
+      const targetIncluded =
+        overrides?.includedConversationIds !== undefined
+          ? overrides.includedConversationIds
+          : includedSessionIds;
+      const targetTags = overrides?.tags !== undefined ? overrides.tags : selectedTags;
+      const targetUncat =
+        overrides?.includeUncategorized !== undefined
+          ? overrides.includeUncategorized
+          : includeUncategorized;
+      const preserveCollapsed = Boolean(overrides?.preserveCollapsed);
+      const silent = Boolean(overrides?.silent);
+
+      if (connState === 'standalone' || !appRef.current || !capabilities.serverTools) {
+        const baseDoc = doc ?? MOCK_DOCUMENT;
+        const mockSessionNode: MindMapNode = {
+          id: `conv:${baseDoc.conversationId}`,
+          parentId: 'root',
+          label: baseDoc.title,
+          summary: `${baseDoc.nodes.length} 节点`,
+          status: 'question',
+          sourceConversationId: baseDoc.conversationId,
+          sourceNodeId: 'root',
+          isSessionNode: true,
+          createdAt: baseDoc.updatedAt,
+          updatedAt: baseDoc.updatedAt,
+        };
+        const childNodes = baseDoc.nodes
+          .filter((n) => n.id !== 'root')
+          .map((n) => ({
+            ...n,
+            id: `${baseDoc.conversationId}::${n.id}`,
+            parentId:
+              n.parentId === 'root' || !n.parentId
+                ? mockSessionNode.id
+                : `${baseDoc.conversationId}::${n.parentId}`,
+            sourceConversationId: baseDoc.conversationId,
+            sourceNodeId: n.id,
+          }));
+        const mockWsDoc: MindMapDocument = {
+          schemaVersion: 1,
+          conversationId: 'workspace:mock',
+          title: '本地预览工作空间',
+          version: 1,
+          updatedAt: baseDoc.updatedAt,
+          nodes: [
+            {
+              id: 'root',
+              parentId: null,
+              label: '本地预览工作空间',
+              summary: `已聚合 1/1 个会话 · 共 ${childNodes.length} 个主题节点`,
+              status: 'question',
+              createdAt: baseDoc.updatedAt,
+              updatedAt: baseDoc.updatedAt,
+            },
+            mockSessionNode,
+            ...childNodes,
+          ],
+        };
+        setWorkspaceData({
+          workspacePath: '',
+          workspaceLabel: '本地预览工作空间',
+          document: mockWsDoc,
+          sessions: [
+            {
+              conversationId: baseDoc.conversationId,
+              title: baseDoc.title,
+              updatedAt: baseDoc.updatedAt,
+              nodeCount: baseDoc.nodes.length,
+            },
+          ],
+          availableWorkspaces: [],
+          allTags: [],
+          totalSessions: 1,
+          includedSessions: 1,
+        });
+        if (!preserveCollapsed) {
+          setCollapsedIds(new Set());
+        }
+        return;
+      }
+
+      if (!silent) {
+        setLoading(true);
+      }
+      try {
+        const args: Record<string, unknown> = {
+          includeUncategorized: targetUncat,
+        };
+        if (targetWs === '__ALL__') {
+          args.allWorkspaces = true;
+        } else if (targetWs) {
+          args.workspacePath = targetWs;
+        } else if (doc?.workspacePath) {
+          args.workspacePath = doc.workspacePath;
+        }
+        if (targetIncluded !== null) {
+          args.includedConversationIds = targetIncluded;
+        }
+        if (targetTags.length > 0) {
+          args.tags = targetTags;
+        }
+        const res = await appRef.current.callServerTool({
+          name: 'app_get_workspace_map',
+          arguments: args,
+        });
+        const sc = (res as { structuredContent?: WorkspaceMapResult & { maps?: MapSummary[] } })
+          ?.structuredContent;
+        if (sc?.document) {
+          setWorkspaceData(sc);
+          if (sc.maps) setMaps(sc.maps);
+          if (!preserveCollapsed) {
+            setCollapsedIds(new Set());
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          showToast(`加载工作空间导图失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [
+      selectedWorkspacePath,
+      includedSessionIds,
+      selectedTags,
+      includeUncategorized,
+      connState,
+      capabilities.serverTools,
+      doc,
+      showToast,
+    ],
+  );
+  loadWorkspaceMapRef.current = loadWorkspaceMap;
+
+  const handleScopeModeChange = useCallback(
+    (nextScope: ScopeMode) => {
+      setScopeMode(nextScope);
+      setSelectedNodeId(null);
+      setCollapsedIds(new Set());
+      if (nextScope === 'workspace') {
+        void loadWorkspaceMap();
+      }
+    },
+    [loadWorkspaceMap],
+  );
+
+  const handleSelectWorkspacePath = useCallback(
+    (wsPath: string) => {
+      setSelectedWorkspacePath(wsPath);
+      setIncludedSessionIds(null);
+      setSelectedTags([]);
+      void loadWorkspaceMap({
+        workspacePath: wsPath,
+        includedConversationIds: null,
+        tags: [],
+      });
+    },
+    [loadWorkspaceMap],
+  );
+
+  const handleToggleSessionIncluded = useCallback(
+    (convId: string) => {
+      const allIds = workspaceData?.sessions.map((s) => s.conversationId) ?? [];
+      const current = includedSessionIds === null ? allIds : includedSessionIds;
+      const next = current.includes(convId)
+        ? current.filter((id) => id !== convId)
+        : [...current, convId];
+      setIncludedSessionIds(next);
+      void loadWorkspaceMap({ includedConversationIds: next, preserveCollapsed: true });
+    },
+    [workspaceData, includedSessionIds, loadWorkspaceMap],
+  );
+
+  const handleSelectAllSessions = useCallback(
+    (ids: string[] | null) => {
+      setIncludedSessionIds(ids);
+      void loadWorkspaceMap({ includedConversationIds: ids, preserveCollapsed: true });
+    },
+    [loadWorkspaceMap],
+  );
+
+  const handleToggleWorkspaceTag = useCallback(
+    (tag: string) => {
+      const next = selectedTags.includes(tag)
+        ? selectedTags.filter((t) => t !== tag)
+        : [...selectedTags, tag];
+      setSelectedTags(next);
+      void loadWorkspaceMap({ tags: next, preserveCollapsed: true });
+    },
+    [selectedTags, loadWorkspaceMap],
+  );
+
+  const handleToggleIncludeUncategorized = useCallback(() => {
+    const next = !includeUncategorized;
+    setIncludeUncategorized(next);
+    void loadWorkspaceMap({ includeUncategorized: next, preserveCollapsed: true });
+  }, [includeUncategorized, loadWorkspaceMap]);
+
+  const handleAssignUncategorizedToWorkspace = useCallback(async () => {
+    const targetWs =
+      (selectedWorkspacePath && selectedWorkspacePath !== '__ALL__'
+        ? selectedWorkspacePath
+        : workspaceData?.workspacePath) || doc?.workspacePath;
+    if (!targetWs || !appRef.current || !capabilities.serverTools) return;
+    const uncategorizedIds = maps
+      .filter((m) => !m.workspacePath)
+      .map((m) => m.conversationId);
+    if (uncategorizedIds.length === 0) return;
+
+    try {
+      const res = await appRef.current.callServerTool({
+        name: 'app_assign_workspace',
+        arguments: {
+          conversationIds: uncategorizedIds,
+          workspacePath: targetWs,
+        },
+      });
+      const sc = (res as { structuredContent?: { updatedCount?: number; maps?: MapSummary[] } })
+        ?.structuredContent;
+      if (sc?.maps) setMaps(sc.maps);
+      showToast(`已将 ${sc?.updatedCount ?? uncategorizedIds.length} 个历史会话归类到当前工作空间`);
+      await loadWorkspaceMap({ workspacePath: targetWs });
+    } catch (err) {
+      showToast(`归类失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [
+    selectedWorkspacePath,
+    workspaceData?.workspacePath,
+    doc?.workspacePath,
+    capabilities.serverTools,
+    maps,
+    showToast,
+    loadWorkspaceMap,
+  ]);
+
   // 全局撤销/重做快捷键（在输入框内输入时不拦截）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (scopeMode === 'workspace') return;
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (
@@ -822,7 +1105,7 @@ export default function App() {
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [historyState.canUndo, historyState.canRedo, handleHistoryNavigate]);
+  }, [scopeMode, historyState.canUndo, historyState.canRedo, handleHistoryNavigate]);
 
   const handleResetFilters = useCallback(() => {
     setSearchQuery('');
@@ -841,14 +1124,16 @@ export default function App() {
     }, 12000);
   }, []);
 
+  const activeDoc = scopeMode === 'workspace' ? (workspaceData?.document ?? null) : doc;
+
   const exportFileViaServer = useCallback(
     async (format: 'md' | 'svg' | 'png', content: string): Promise<boolean> => {
-      if (!doc || !appRef.current) return false;
+      if (!activeDoc || !appRef.current) return false;
       try {
         const res = await appRef.current.callServerTool({
           name: 'app_export_file',
           arguments: {
-            title: doc.title,
+            title: activeDoc.title,
             format,
             content,
           },
@@ -872,7 +1157,7 @@ export default function App() {
         return false;
       }
     },
-    [doc, showExportNotice, showToast],
+    [activeDoc, showExportNotice, showToast],
   );
 
   const handleOpenExportedFile = useCallback(
@@ -899,24 +1184,24 @@ export default function App() {
   );
 
   const handleExportMarkdown = useCallback(async () => {
-    if (!doc) return;
+    if (!activeDoc) return;
     if (connState !== 'standalone' && capabilities.serverTools && appRef.current) {
-      const md = buildMarkdownOutline(doc);
+      const md = buildMarkdownOutline(activeDoc);
       await exportFileViaServer('md', md);
       return;
     }
-    exportMarkdown(doc);
+    exportMarkdown(activeDoc);
     showToast('已导出 Markdown 文件');
-  }, [doc, connState, capabilities.serverTools, exportFileViaServer, showToast]);
+  }, [activeDoc, connState, capabilities.serverTools, exportFileViaServer, showToast]);
 
   const handleCopyMarkdown = useCallback(async () => {
-    if (!doc) return;
-    const ok = await copyMarkdownToClipboard(doc);
+    if (!activeDoc) return;
+    const ok = await copyMarkdownToClipboard(activeDoc);
     showToast(ok ? '已复制 Markdown 大纲到剪贴板' : '复制失败，请使用导出 .md 文件');
-  }, [doc, showToast]);
+  }, [activeDoc, showToast]);
 
   const handleExportSvg = useCallback(async () => {
-    if (!doc) return;
+    if (!activeDoc) return;
     if (viewMode !== 'canvas') {
       setViewMode('canvas');
       setPendingImageExport('svg');
@@ -931,12 +1216,12 @@ export default function App() {
       await exportFileViaServer('svg', svgText);
       return;
     }
-    const ok = exportSvg(svgRef.current, doc.title);
+    const ok = exportSvg(svgRef.current, activeDoc.title);
     showToast(ok ? '已导出 SVG 矢量图' : '当前画布未就绪，导出失败');
-  }, [doc, viewMode, connState, capabilities.serverTools, exportFileViaServer, showToast]);
+  }, [activeDoc, viewMode, connState, capabilities.serverTools, exportFileViaServer, showToast]);
 
   const handleExportPng = useCallback(async () => {
-    if (!doc) return;
+    if (!activeDoc) return;
     if (viewMode !== 'canvas') {
       setViewMode('canvas');
       setPendingImageExport('png');
@@ -951,13 +1236,13 @@ export default function App() {
       await exportFileViaServer('png', pngBase64);
       return;
     }
-    const ok = await exportPng(svgRef.current, doc.title);
+    const ok = await exportPng(svgRef.current, activeDoc.title);
     showToast(ok ? '已导出 PNG 高清图' : '导出 PNG 失败');
-  }, [doc, viewMode, connState, capabilities.serverTools, exportFileViaServer, showToast]);
+  }, [activeDoc, viewMode, connState, capabilities.serverTools, exportFileViaServer, showToast]);
 
   // 大纲视图触发 SVG/PNG 导出时，等待切回画布并渲染后再执行序列化
   useEffect(() => {
-    if (!pendingImageExport || viewMode !== 'canvas' || !doc) return;
+    if (!pendingImageExport || viewMode !== 'canvas' || !activeDoc) return;
     let cancelled = false;
     const raf1 = requestAnimationFrame(() => {
       requestAnimationFrame(async () => {
@@ -983,10 +1268,10 @@ export default function App() {
           return;
         }
         if (format === 'svg') {
-          const ok = exportSvg(svgRef.current, doc.title);
+          const ok = exportSvg(svgRef.current, activeDoc.title);
           showToast(ok ? '已导出 SVG 矢量图' : '当前画布未就绪，导出失败');
         } else {
-          const ok = await exportPng(svgRef.current, doc.title);
+          const ok = await exportPng(svgRef.current, activeDoc.title);
           showToast(ok ? '已导出 PNG 高清图' : '导出 PNG 失败');
         }
       });
@@ -998,7 +1283,7 @@ export default function App() {
   }, [
     pendingImageExport,
     viewMode,
-    doc,
+    activeDoc,
     connState,
     capabilities.serverTools,
     exportFileViaServer,
@@ -1084,9 +1369,14 @@ export default function App() {
 
   const handleForkConversation = useCallback(
     async (node: MindMapNode, promptText: string, forkTitle: string) => {
-      if (!doc) return;
+      if (!activeDoc) return;
 
       if (connState === 'standalone' || !appRef.current || !capabilities.message) {
+        if (scopeMode === 'workspace') {
+          showToast('本地预览：已模拟分叉新对话');
+          return;
+        }
+        if (!doc) return;
         const mockForkId = `fork-${Date.now().toString(36)}`;
         const updatedNodes = doc.nodes.map((n) =>
           n.id === node.id
@@ -1128,12 +1418,14 @@ export default function App() {
 
         const forkedConvId =
           extractForkConversationId(sendRes) ?? `fork-${Date.now().toString(36)}`;
+        const targetConvId = node.sourceConversationId || activeDoc.conversationId;
+        const targetNodeId = node.sourceNodeId || node.id;
 
         const recordRes = await appRef.current.callServerTool({
           name: 'app_record_fork',
           arguments: {
-            conversationId: doc.conversationId,
-            nodeId: node.id,
+            conversationId: targetConvId,
+            nodeId: targetNodeId,
             fork: {
               conversationId: forkedConvId,
               title: forkTitle,
@@ -1143,14 +1435,16 @@ export default function App() {
         });
 
         const payload = extractPayload(recordRes);
-        if (payload?.document) {
+        if (scopeMode === 'workspace') {
+          await loadWorkspaceMap({ preserveCollapsed: true, silent: true });
+        } else if (payload?.document) {
           prevDocRef.current = payload.document;
           setDoc(payload.document);
         }
         if (payload?.maps) {
           setMaps(payload.maps);
         }
-        if (payload?.historyState) {
+        if (payload?.historyState && scopeMode !== 'workspace') {
           setHistoryState(payload.historyState);
         }
         showToast('已创建分叉新对话并记录到节点');
@@ -1158,7 +1452,7 @@ export default function App() {
         showToast(`分叉失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [doc, connState, capabilities.message, showToast],
+    [activeDoc, doc, scopeMode, connState, capabilities.message, loadWorkspaceMap, showToast],
   );
 
   const handleOpenLink = useCallback(
@@ -1176,10 +1470,45 @@ export default function App() {
     [connState, capabilities.openLinks, showToast],
   );
 
+  const handleOpenSourceConversation = useCallback(
+    async (conversationId: string, nodeId?: string) => {
+      setScopeMode('session');
+      setSelectedNodeId(null);
+      setCollapsedIds(new Set());
+      let loadedDoc: MindMapDocument | null = null;
+      if (connState !== 'standalone') {
+        loadedDoc = await loadMapById(conversationId);
+      } else {
+        loadedDoc = doc;
+      }
+      if (nodeId) {
+        if (loadedDoc) {
+          const ancestors = getAncestorPath(loadedDoc.nodes, nodeId);
+          setCollapsedIds((prev) => {
+            const next = new Set(prev);
+            for (const anc of ancestors) {
+              if (anc.id !== nodeId) next.delete(anc.id);
+            }
+            return next;
+          });
+        }
+        setSelectedNodeId(nodeId);
+        setFocusNodeId(nodeId);
+        setFocusTrigger((t) => t + 1);
+      }
+    },
+    [connState, doc, loadMapById],
+  );
+
   const selectedNode = useMemo(() => {
-    if (!doc || !selectedNodeId) return null;
-    return doc.nodes.find((n) => n.id === selectedNodeId) ?? null;
-  }, [doc, selectedNodeId]);
+    if (!activeDoc || !selectedNodeId) return null;
+    return activeDoc.nodes.find((n) => n.id === selectedNodeId) ?? null;
+  }, [activeDoc, selectedNodeId]);
+
+  const uncategorizedCount = useMemo(
+    () => maps.filter((m) => !m.workspacePath).length,
+    [maps],
+  );
 
   const mapOptions = useMemo(() => {
     if (!doc) return maps;
@@ -1200,15 +1529,15 @@ export default function App() {
   const filterState = useMemo(
     () =>
       computeFilterSets(
-        doc?.nodes ?? [],
+        activeDoc?.nodes ?? [],
         searchQuery,
         statusFilter,
         onlyStarred,
       ),
-    [doc?.nodes, searchQuery, statusFilter, onlyStarred],
+    [activeDoc?.nodes, searchQuery, statusFilter, onlyStarred],
   );
 
-  const isMapEmpty = Boolean(doc && doc.nodes.length <= 1);
+  const isMapEmpty = Boolean(scopeMode === 'session' && doc && doc.nodes.length <= 1);
   const canSendAiMessage = connState === 'standalone' || capabilities.message;
   const aiBusy = Boolean(aiActionPending);
 
@@ -1218,12 +1547,32 @@ export default function App() {
 
       {/* 顶部工具栏 */}
       <Toolbar
+        scopeMode={scopeMode}
+        onScopeModeChange={handleScopeModeChange}
+        workspaceData={workspaceData}
+        selectedWorkspacePath={selectedWorkspacePath}
+        onSelectWorkspacePath={handleSelectWorkspacePath}
+        includedSessionIds={includedSessionIds}
+        onToggleSessionIncluded={handleToggleSessionIncluded}
+        onSelectAllSessions={handleSelectAllSessions}
+        selectedTags={selectedTags}
+        onToggleWorkspaceTag={handleToggleWorkspaceTag}
+        includeUncategorized={includeUncategorized}
+        onToggleIncludeUncategorized={handleToggleIncludeUncategorized}
+        onAssignUncategorizedToWorkspace={() => void handleAssignUncategorizedToWorkspace()}
+        uncategorizedCount={uncategorizedCount}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
         autoFollow={autoFollow}
         onToggleAutoFollow={() => setAutoFollow((v) => !v)}
         loading={loading}
-        onRefresh={() => void loadMapById(doc?.conversationId)}
+        onRefresh={() => {
+          if (scopeMode === 'workspace') {
+            void loadWorkspaceMap();
+          } else {
+            void loadMapById(doc?.conversationId);
+          }
+        }}
         aiActionPending={aiActionPending}
         confirmRebuild={confirmRebuild}
         rebuildBtnRef={rebuildBtnRef}
@@ -1232,7 +1581,7 @@ export default function App() {
         onBackfillClick={handleBackfillClick}
         capabilities={capabilities}
         connState={connState}
-        doc={doc}
+        doc={activeDoc}
         mapOptions={mapOptions}
         onSelectMap={(cid) => void loadMapById(cid)}
         searchQuery={searchQuery}
@@ -1303,7 +1652,7 @@ export default function App() {
         </div>
       )}
 
-      {doc && !isMapEmpty && resolvedBy === 'fallback' && !dismissedFallbackBanner && (
+      {scopeMode === 'session' && doc && !isMapEmpty && resolvedBy === 'fallback' && !dismissedFallbackBanner && (
         <div className="fallback-banner" role="region" aria-label="历史导图回溯提示">
           <div className="fallback-banner-main">
             <History size={13} style={{ color: 'var(--mm-accent)', flexShrink: 0 }} />
@@ -1338,50 +1687,58 @@ export default function App() {
 
       {/* 主视图区 */}
       <div className="main-area">
-        {!doc ? (
+        {!activeDoc ? (
           <div className="empty-note" style={{ marginTop: 24 }}>
-            {connState === 'connecting' ? '正在连接 Antigravity 宿主...' : '等待加载当前对话思维导图...'}
+            {connState === 'connecting' ? '正在连接 Antigravity 宿主...' : '等待加载思维导图...'}
           </div>
         ) : viewMode === 'canvas' ? (
           <MindMapCanvas
             svgRef={svgRef}
-            conversationId={doc.conversationId}
-            nodes={doc.nodes}
+            conversationId={activeDoc.conversationId}
+            nodes={activeDoc.nodes}
             selectedNodeId={selectedNodeId}
             onSelectNode={handleSelectNode}
             collapsedIds={collapsedIds}
             onToggleCollapse={handleToggleCollapse}
-            newNodeIds={newNodeIds}
-            updatedNodeIds={updatedNodeIds}
+            newNodeIds={scopeMode === 'workspace' ? EMPTY_ID_SET : newNodeIds}
+            updatedNodeIds={scopeMode === 'workspace' ? EMPTY_ID_SET : updatedNodeIds}
             focusNodeId={focusNodeId}
             focusTrigger={focusTrigger}
             isFiltering={filterState.isFiltering}
             matchedIds={filterState.matchedIds}
             visibleIds={filterState.visibleIds}
             onResetFilters={handleResetFilters}
-            onEditNode={handleEditNode}
-            onReparentNode={(nid, pid) => void handleReparentNode(nid, pid)}
+            onEditNode={scopeMode === 'workspace' ? undefined : handleEditNode}
+            onReparentNode={
+              scopeMode === 'workspace'
+                ? undefined
+                : (nid, pid) => void handleReparentNode(nid, pid)
+            }
           />
         ) : (
           <OutlineView
-            nodes={doc.nodes}
+            nodes={activeDoc.nodes}
             selectedNodeId={selectedNodeId}
             onSelectNode={handleSelectNode}
             collapsedIds={collapsedIds}
             onToggleCollapse={handleToggleCollapse}
-            newNodeIds={newNodeIds}
-            updatedNodeIds={updatedNodeIds}
+            newNodeIds={scopeMode === 'workspace' ? EMPTY_ID_SET : newNodeIds}
+            updatedNodeIds={scopeMode === 'workspace' ? EMPTY_ID_SET : updatedNodeIds}
             searchQuery={searchQuery}
             isFiltering={filterState.isFiltering}
             matchedIds={filterState.matchedIds}
             visibleIds={filterState.visibleIds}
             onResetFilters={handleResetFilters}
-            onEditNode={handleEditNode}
-            onReparentNode={(nid, pid) => void handleReparentNode(nid, pid)}
+            onEditNode={scopeMode === 'workspace' ? undefined : handleEditNode}
+            onReparentNode={
+              scopeMode === 'workspace'
+                ? undefined
+                : (nid, pid) => void handleReparentNode(nid, pid)
+            }
           />
         )}
 
-        {doc && isMapEmpty && dismissedGuideConvId !== doc.conversationId && (
+        {scopeMode === 'session' && doc && isMapEmpty && dismissedGuideConvId !== doc.conversationId && (
           transcriptMeta && transcriptMeta.totalTurns > 0 ? (
             <div className="empty-guide-card" role="region" aria-label="历史对话补图引导">
               <div className="empty-guide-header">
@@ -1435,16 +1792,18 @@ export default function App() {
       </div>
 
       {/* 底部节点详情抽屉 */}
-      {doc && selectedNode && (
+      {activeDoc && selectedNode && (
         <DetailDrawer
           node={selectedNode}
-          allNodes={doc.nodes}
-          conversationId={doc.conversationId}
+          allNodes={activeDoc.nodes}
+          conversationId={activeDoc.conversationId}
           capabilities={capabilities}
           isStandalone={connState === 'standalone'}
+          readOnly={scopeMode === 'workspace'}
           autoEditToken={autoEditToken}
           onClose={() => setSelectedNodeId(null)}
           onSelectNode={handleSelectNode}
+          onOpenSourceConversation={(cid, nid) => void handleOpenSourceConversation(cid, nid)}
           onFetchTurnDetails={handleFetchTurnDetails}
           onCiteContext={handleCiteContext}
           onForkConversation={handleForkConversation}

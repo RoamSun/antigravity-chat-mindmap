@@ -3,11 +3,56 @@ import path from 'node:path';
 import type {
   ForkRecord,
   HistoryState,
+  MapSummary,
   MindMapDocument,
   MindMapNode,
   MindMapOperation,
   NodeStatus,
+  WorkspaceMapResult,
 } from './types.js';
+
+export interface DocumentMetaPatch {
+  workspacePath?: string;
+  parentConversationId?: string;
+  tags?: string[];
+}
+
+export function normalizeWorkspacePath(input?: string): string | undefined {
+  if (!input) return undefined;
+  const trimmed = input.trim();
+  if (!trimmed) return undefined;
+  // 统一去除末尾斜杠（保留 Windows 盘符根目录如 D:\）
+  const normalized = path.normalize(trimmed);
+  if (/^[a-zA-Z]:[\\/]$/.test(normalized)) {
+    return normalized;
+  }
+  return normalized.replace(/[\\/]+$/, '');
+}
+
+function workspaceCompareKey(input?: string): string {
+  const norm = normalizeWorkspacePath(input);
+  if (!norm) return '';
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function getWorkspaceLabel(workspacePath?: string): string {
+  const norm = normalizeWorkspacePath(workspacePath);
+  if (!norm) return '全部工作空间';
+  const base = path.basename(norm);
+  return base || norm;
+}
+
+function mergeTags(existing?: string[], incoming?: string[]): string[] | undefined {
+  if (!incoming && !existing) return undefined;
+  const merged = Array.from(
+    new Set(
+      [...(existing ?? []), ...(incoming ?? [])]
+        .map((t) => t.trim())
+        .filter(Boolean),
+    ),
+  );
+  return merged.length > 0 ? merged : undefined;
+}
 
 export const CURRENT_SCHEMA_VERSION = 1;
 const MAX_HISTORY_SNAPSHOTS = 5;
@@ -235,12 +280,42 @@ export class MindMapStore {
     }
   }
 
-  getOrCreateMap(conversationId: string, title?: string): MindMapDocument {
+  getOrCreateMap(
+    conversationId: string,
+    title?: string,
+    meta?: DocumentMetaPatch,
+  ): MindMapDocument {
     const existing = this.getMap(conversationId);
+    const normWs = normalizeWorkspacePath(meta?.workspacePath);
     if (existing) {
+      const nextWs = normWs ?? existing.workspacePath;
+      const nextParent = meta?.parentConversationId?.trim() || existing.parentConversationId;
+      const nextTags = mergeTags(existing.tags, meta?.tags);
+      const changed =
+        nextWs !== existing.workspacePath ||
+        nextParent !== existing.parentConversationId ||
+        JSON.stringify(nextTags ?? []) !== JSON.stringify(existing.tags ?? []);
+      if (changed) {
+        return this.saveMap(
+          {
+            ...existing,
+            workspacePath: nextWs,
+            parentConversationId: nextParent,
+            tags: nextTags,
+          },
+          { recordHistory: false },
+        );
+      }
       return existing;
     }
     const created = createEmptyDocument(conversationId, title || '当前对话');
+    if (normWs) created.workspacePath = normWs;
+    if (meta?.parentConversationId?.trim()) {
+      created.parentConversationId = meta.parentConversationId.trim();
+    }
+    if (meta?.tags?.length) {
+      created.tags = mergeTags(undefined, meta.tags);
+    }
     this.saveMap(created, { recordHistory: false });
     return created;
   }
@@ -345,33 +420,239 @@ export class MindMapStore {
     };
   }
 
-  listMaps(): Array<{ conversationId: string; title: string; updatedAt: string; nodeCount: number }> {
+  private readAllMaps(): MindMapDocument[] {
     if (!fs.existsSync(this.mapsDir)) return [];
-    const results: Array<{ conversationId: string; title: string; updatedAt: string; nodeCount: number }> = [];
+    const docs: MindMapDocument[] = [];
     for (const file of fs.readdirSync(this.mapsDir)) {
       if (!file.endsWith('.json')) continue;
       try {
         const doc = JSON.parse(fs.readFileSync(path.join(this.mapsDir, file), 'utf8')) as MindMapDocument;
-        results.push({
-          conversationId: doc.conversationId,
-          title: doc.title,
-          updatedAt: doc.updatedAt,
-          nodeCount: Array.isArray(doc.nodes) ? doc.nodes.length : 0,
-        });
+        docs.push(this.normalizeDocument(doc));
       } catch {
         // skip invalid file
       }
     }
-    results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return results;
+    docs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return docs;
+  }
+
+  private toMapSummary(doc: MindMapDocument): MapSummary {
+    const nodes = Array.isArray(doc.nodes) ? doc.nodes : [];
+    return {
+      conversationId: doc.conversationId,
+      title: doc.title,
+      updatedAt: doc.updatedAt,
+      nodeCount: nodes.length,
+      workspacePath: normalizeWorkspacePath(doc.workspacePath),
+      parentConversationId: doc.parentConversationId,
+      tags: doc.tags,
+      issueCount: nodes.filter((n) => n.status === 'issue').length,
+      starredCount: nodes.filter((n) => Boolean(n.starred)).length,
+    };
+  }
+
+  listMaps(): MapSummary[] {
+    return this.readAllMaps().map((doc) => this.toMapSummary(doc));
+  }
+
+  assignWorkspace(conversationIds: string[], workspacePath: string): number {
+    const normWs = normalizeWorkspacePath(workspacePath);
+    if (!normWs) return 0;
+    let updated = 0;
+    for (const convId of conversationIds) {
+      const doc = this.getMap(convId);
+      if (!doc) continue;
+      if (workspaceCompareKey(doc.workspacePath) === workspaceCompareKey(normWs)) continue;
+      this.saveMap(
+        {
+          ...doc,
+          workspacePath: normWs,
+        },
+        { recordHistory: false },
+      );
+      updated += 1;
+    }
+    return updated;
+  }
+
+  buildWorkspaceMap(options?: {
+    workspacePath?: string;
+    allWorkspaces?: boolean;
+    includedConversationIds?: string[];
+    tags?: string[];
+    includeUncategorized?: boolean;
+  }): WorkspaceMapResult {
+    const allDocs = this.readAllMaps();
+    const workspaceMap = new Map<string, string>();
+    for (const doc of allDocs) {
+      const norm = normalizeWorkspacePath(doc.workspacePath);
+      if (norm) {
+        const key = workspaceCompareKey(norm);
+        if (!workspaceMap.has(key)) {
+          workspaceMap.set(key, norm);
+        }
+      }
+    }
+    const availableWorkspaces = Array.from(workspaceMap.values());
+
+    const isAllWorkspaces =
+      Boolean(options?.allWorkspaces) || options?.workspacePath === '__ALL__';
+
+    // 确定目标工作空间：若显式指定全部工作空间则返回空路径，否则按 入参 -> 最近活跃会话 -> 首个可用工作空间 回退
+    let targetWs = '';
+    if (!isAllWorkspaces) {
+      targetWs = normalizeWorkspacePath(options?.workspacePath) ?? '';
+      if (!targetWs) {
+        const lastActiveId = this.getLastActiveConversationId();
+        const lastDoc = lastActiveId
+          ? allDocs.find((d) => d.conversationId === lastActiveId)
+          : undefined;
+        targetWs =
+          normalizeWorkspacePath(lastDoc?.workspacePath) ??
+          availableWorkspaces[0] ??
+          '';
+      }
+    }
+    const targetKey = workspaceCompareKey(targetWs);
+    const includeUncategorized = options?.includeUncategorized ?? targetKey === '';
+
+    // 筛选属于当前工作空间（及可选未归类）的会话
+    const workspaceDocs = allDocs.filter((doc) => {
+      const docKey = workspaceCompareKey(doc.workspacePath);
+      if (!docKey) return includeUncategorized;
+      if (!targetKey) return true;
+      return docKey === targetKey;
+    });
+
+    const sessions = workspaceDocs.map((d) => this.toMapSummary(d));
+    const tagSet = new Set<string>();
+    for (const s of sessions) {
+      for (const t of s.tags ?? []) {
+        tagSet.add(t);
+      }
+    }
+    const allTags = Array.from(tagSet).sort();
+
+    // 二次过滤：按勾选会话与标签过滤
+    const includedIdSet =
+      options?.includedConversationIds !== undefined
+        ? new Set(options.includedConversationIds)
+        : null;
+    const filterTags = (options?.tags ?? []).map((t) => t.trim()).filter(Boolean);
+
+    const includedDocs = workspaceDocs.filter((doc) => {
+      if (includedIdSet && !includedIdSet.has(doc.conversationId)) {
+        return false;
+      }
+      if (filterTags.length > 0) {
+        const docTags = doc.tags ?? [];
+        if (!filterTags.some((t) => docTags.includes(t))) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const now = nowIso();
+    const workspaceLabel = getWorkspaceLabel(targetWs);
+    const aggregatedNodes: MindMapNode[] = [];
+    let latestUpdatedAt = now;
+
+    // 统计真实业务节点数（不含虚拟根节点与会话容器节点）
+    let totalDetailNodes = 0;
+    for (const doc of includedDocs) {
+      if (doc.updatedAt && doc.updatedAt > latestUpdatedAt) {
+        latestUpdatedAt = doc.updatedAt;
+      }
+      const docRoot = doc.nodes.find((n) => n.id === 'root');
+      const sessionNodeId = `conv:${doc.conversationId}`;
+      const hasIssue = doc.nodes.some((n) => n.status === 'issue');
+      const tagSummary = doc.tags?.length ? doc.tags.map((t) => `#${t}`).join(' ') : undefined;
+      const summaryParts = [
+        docRoot?.summary,
+        tagSummary,
+        `${doc.nodes.length} 节点`,
+      ].filter(Boolean);
+
+      aggregatedNodes.push({
+        id: sessionNodeId,
+        parentId: 'root',
+        label: doc.title || '未命名会话',
+        summary: summaryParts.join(' · '),
+        status: hasIssue ? 'issue' : docRoot?.status ?? 'question',
+        starred: docRoot?.starred ?? false,
+        turnRefs: docRoot?.turnRefs ?? [],
+        sourceConversationId: doc.conversationId,
+        sourceNodeId: 'root',
+        isSessionNode: true,
+        sessionParentConversationId: doc.parentConversationId,
+        forkedConversations: docRoot?.forkedConversations,
+        createdAt: docRoot?.createdAt ?? doc.updatedAt ?? now,
+        updatedAt: doc.updatedAt ?? now,
+      });
+
+      const localIdSet = new Set(doc.nodes.map((n) => n.id));
+      for (const node of doc.nodes) {
+        if (node.id === 'root') continue;
+        totalDetailNodes += 1;
+        const scopedId = `${doc.conversationId}::${node.id}`;
+        const hasLocalParent =
+          node.parentId && node.parentId !== 'root' && localIdSet.has(node.parentId);
+        const scopedParentId = hasLocalParent
+          ? `${doc.conversationId}::${node.parentId}`
+          : sessionNodeId;
+
+        aggregatedNodes.push({
+          ...node,
+          id: scopedId,
+          parentId: scopedParentId,
+          sourceConversationId: doc.conversationId,
+          sourceNodeId: node.id,
+        });
+      }
+    }
+
+    const rootNode: MindMapNode = {
+      id: 'root',
+      parentId: null,
+      label: workspaceLabel,
+      summary: `已聚合 ${includedDocs.length}/${workspaceDocs.length} 个会话 · 共 ${totalDetailNodes} 个主题节点`,
+      status: aggregatedNodes.some((n) => n.status === 'issue') ? 'issue' : 'question',
+      starred: false,
+      turnRefs: [],
+      createdAt: now,
+      updatedAt: latestUpdatedAt,
+    };
+
+    const virtualDoc: MindMapDocument = {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      conversationId: `workspace:${targetKey || 'all'}`,
+      title: workspaceLabel,
+      workspacePath: targetWs || undefined,
+      version: 1,
+      updatedAt: latestUpdatedAt,
+      nodes: [rootNode, ...aggregatedNodes],
+    };
+
+    return {
+      workspacePath: targetWs,
+      workspaceLabel,
+      document: virtualDoc,
+      sessions,
+      availableWorkspaces,
+      allTags,
+      totalSessions: workspaceDocs.length,
+      includedSessions: includedDocs.length,
+    };
   }
 
   applyOperations(
     conversationId: string,
     operations: MindMapOperation[],
     title?: string,
+    meta?: DocumentMetaPatch,
   ): MindMapDocument {
-    const doc = this.getOrCreateMap(conversationId, title);
+    const doc = this.getOrCreateMap(conversationId, title, meta);
     const hasDelete = operations.some((op) => op.op === 'delete');
     if (hasDelete) {
       this.saveSnapshot(doc, 'delete');
@@ -513,6 +794,7 @@ export class MindMapStore {
       starred?: boolean;
       turnRefs?: number[];
     }>,
+    meta?: DocumentMetaPatch,
   ): MindMapDocument {
     const existing = this.getMap(conversationId);
     if (existing) {
@@ -600,9 +882,9 @@ export class MindMapStore {
         rootNode && (rootNode.locked || rootNode.editedBy === 'user')
           ? rootNode.label
           : title.trim() || rootNode?.label || '当前对话',
-      workspacePath: existing?.workspacePath,
-      parentConversationId: existing?.parentConversationId,
-      tags: existing?.tags,
+      workspacePath: normalizeWorkspacePath(meta?.workspacePath) ?? existing?.workspacePath,
+      parentConversationId: meta?.parentConversationId?.trim() || existing?.parentConversationId,
+      tags: mergeTags(existing?.tags, meta?.tags),
       version: existing?.version ?? 0,
       updatedAt: now,
       nodes,

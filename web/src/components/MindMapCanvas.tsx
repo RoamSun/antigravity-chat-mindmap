@@ -653,9 +653,14 @@ export default function MindMapCanvas({
                       rx={8}
                       fill={isSelected ? 'var(--mm-bg-tertiary)' : 'var(--mm-bg-secondary)'}
                       stroke={
-                        isSelected || isMatched ? 'var(--mm-accent)' : 'var(--mm-border)'
+                        isSelected || isMatched
+                          ? 'var(--mm-accent)'
+                          : node.isSessionNode
+                            ? 'var(--mm-accent)'
+                            : 'var(--mm-border)'
                       }
-                      strokeWidth={isSelected || isMatched ? 2 : 1}
+                      strokeWidth={isSelected || isMatched ? 2 : node.isSessionNode ? 1.5 : 1}
+                      strokeDasharray={node.isSessionNode && !isSelected ? '4 2' : undefined}
                     />
 
                     {/* 左侧状态色条 */}

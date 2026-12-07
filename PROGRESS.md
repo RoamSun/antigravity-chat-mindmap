@@ -37,20 +37,20 @@
 | 插件清单 | `plugin/plugin.json` | ✅ 已完成 | 插件名 `chat-mindmap`，含 `logo` 与 `suggestedPrompts` |
 | 插件清单 | `plugin/mcp_config.json` | ✅ 已完成 | 启动 `node ${PLUGIN_ROOT}/server/dist/index.cjs --data-dir=${PLUGIN_DATA} --html-path=${PLUGIN_ROOT}/web/dist/index.html` |
 | 插件资源 | `plugin/assets/logo.svg` | ✅ 已完成 | 128×128 矢量图标 |
-| 规则文件 | `plugin/rules/AGENTS.md` | ✅ Step 4 已完成 | AI 自动增量更新、防膨胀与重整约束规则（无 frontmatter 纯 Markdown） |
+| 规则文件 | `plugin/rules/AGENTS.md` | ✅ Step 6 已更新 | AI 自动增量更新、防膨胀、工作空间与标签绑定约束 |
 | 服务端 | `server/package.json`, `tsconfig.json` | ✅ 已完成 | 依赖已安装（`@modelcontextprotocol/sdk`, `zod`, `esbuild`） |
-| 服务端 | `server/src/types.ts` | ✅ Step 4 已更新 | 核心数据 Schema、操作类型与 `TranscriptMeta` 定义 |
-| 服务端 | `server/src/store.ts` | ✅ 已完成 | `${PLUGIN_DATA}/maps/*.json` 原子读写、增量 `applyOperations`、`rebuildMap`、`recordFork` |
+| 服务端 | `server/src/types.ts` | ✅ Step 6 已更新 | 核心数据 Schema、操作类型、`MapSummary` 与 `WorkspaceMapResult` 定义 |
+| 服务端 | `server/src/store.ts` | ✅ Step 6 已更新 | `${PLUGIN_DATA}/maps/*.json` 原子读写、增量/重整、工作空间跨会话零 Token 聚合 `buildWorkspaceMap` 与 25 步持久化 Undo/Redo 栈 |
 | 服务端 | `server/src/transcript.ts` | ✅ Step 4 已更新 | 解析 `transcript_full.jsonl` / `transcript.jsonl`、自动发现最新对话 ID 与 `getTranscriptMeta` 轮次统计 |
-| 服务端 | `server/src/index.ts` | ✅ Step 4 已更新 | 已注册 `ui://chat-mindmap/app.html` 及全部 7 个 MCP Tools，返回携带 `transcriptMeta` |
+| 服务端 | `server/src/index.ts` | ✅ Step 6 已更新 | 已注册 `ui://chat-mindmap/app.html` 及全部 11 个 MCP Tools（含 `app_get_workspace_map` 与 `app_assign_workspace`） |
 | 前端配置 | `web/package.json`, `tsconfig.json`, `vite.config.ts`, `index.html` | ✅ 已完成 | 依赖已安装（React 19, `d3-hierarchy`, `lucide-react`, `@modelcontextprotocol/ext-apps`, `vite-plugin-singlefile`） |
-| 前端基础 | `web/src/types.ts` | ✅ Step 4 已更新 | 前端类型、`TranscriptMeta` 与节点状态配色元数据 |
+| 前端基础 | `web/src/types.ts` | ✅ Step 6 已更新 | 前端类型、`ScopeMode`、`WorkspaceMapResult`、节点溯源字段与状态配色元数据 |
 | 前端基础 | `web/src/mockData.ts` | ✅ 已完成 | `vite dev` 本地独立预览用的 Mock 导图与轮次数据 |
 | 前端基础 | `web/src/utils/tree.ts` | ✅ 已完成 | 树索引、祖先路径、防循环检测、搜索与过滤集合计算、子树删除 |
-| 前端基础 | `web/src/utils/export.ts` | ✅ 已完成 | Markdown / SVG / PNG（2x 高清）导出工具 |
-| 前端样式 | `web/src/styles.css` | ✅ Step 4 已更新 | 适配 350–550px 侧边栏、深浅主题、二次确认警示态与回溯补图空状态卡片 |
-| 前端入口 | `web/src/main.tsx`, `web/src/App.tsx` | ✅ Step 5 已完成 | 已集成双视图切换、历史导图切换器、「同步/重整」指令按钮、历史回溯引导、搜索过滤与手动编辑持久化闭环 |
-| 前端组件 | `web/src/components/*.tsx` | ✅ Step 5 已完成 | 已创建 `Toolbar.tsx`、`MindMapCanvas.tsx`、`OutlineView.tsx`、`DetailDrawer.tsx`、`MarkdownText.tsx` |
+| 前端基础 | `web/src/utils/export.ts` | ✅ Step 5 已更新 | Markdown / SVG / PNG（2x 高清）导出工具（含 CSS 变量递归解析、剪贴板复制及服务端直写内容构造 `buildSvgContent` / `buildPngBase64`） |
+| 前端样式 | `web/src/styles.css` | ✅ Step 6 已更新 | 适配 350–550px 侧边栏、深浅主题、工作空间筛选浮层与会话徽标样式 |
+| 前端入口 | `web/src/main.tsx`, `web/src/App.tsx` | ✅ Step 6 已完成 | 已集成「单会话/工作区」双视角切换、工作空间聚合加载、历史未归类会话一键归类与跨会话原文溯源 |
+| 前端组件 | `web/src/components/*.tsx` | ✅ Step 6 已完成 | 已升级 `Toolbar.tsx`、`MindMapCanvas.tsx`、`OutlineView.tsx`、`DetailDrawer.tsx` |
 
 ---
 
@@ -92,37 +92,52 @@
   - 「引用续聊」在输入框挂起上下文胶囊；
   - 「分叉新对话」在当前项目拉起新对话，且原节点显示分叉标记。
 
-### Step 4：AI 自动更新规则联动（状态：✅ 已完成并部署）
+### Step 4：AI 自动更新规则联动（状态：✅ 已完成并提交 `4d33e34`）
 - **已完成**：
   1. 创建 `plugin/rules/AGENTS.md`（纯 Markdown 无 frontmatter）：明确 `conversationId` 显式绑定、收尾阶段单次增量触发、短确认跳过、不打断多步工具链、旧话题归类、`12 字标题 / 50 字摘要 / 3–4 层 / 同级 ≤6 节点` 防膨胀、严禁塞入大段原文（仅传 `turnRefs`）以及保护用户修改节点与静默回复约定。
-  2. 服务端轻量增强：在 `server/src/transcript.ts` 新增 `getTranscriptMeta()` 仅统计 `USER_INPUT` 轮次数；在 `server/src/index.ts` 的 `open_mindmap`、`update_mindmap`、`rebuild_mindmap`、`app_get_map` 返回的 `structuredContent` 中附带 `transcriptMeta`。
+  2. 服务端轻量增强：在 `server/src/transcript.ts` 新增 `getTranscriptMeta()` 仅统计 `USER_INPUT` 轮次数；在 `server/src/index.ts` 的 `open_mindmap`、`update_mindmap`、`rebuild_mindmap`、`app_get_map` 返回的 `structuredContent` 中附带 `transcriptMeta` 与 `resolvedBy`（`'explicit' | 'fallback' | 'manual'`），同时兼容解析请求 `_meta` 中的 `conversationId`。
   3. 前端联动（`web/src/App.tsx`、`web/src/styles.css`、`web/src/types.ts`）：
      - 顶部工具栏「跟随」「刷新」精简为纯图标按钮，右侧并排提供「同步」（AI 增量补漏）与「重整」（带 4 秒超时与外部点击/Esc 取消的「确认重整?」二次轻确认），受 `hostCapabilities.message` 门控并带进行中防连点状态；
-     - 当导图仅含根节点且检测到 `transcriptMeta.totalTurns > 0` 时，展示「检测到历史对话记录（N 轮）」空状态引导卡片与「一键回溯补图」按钮（支持「暂不」收起）；全新空白对话则展示轻量提示条。
-  4. 执行全量构建与只读烟雾验证，并部署至 `~/.gemini/config/plugins/chat-mindmap/`。
+     - 当导图仅含根节点且检测到 `transcriptMeta.totalTurns > 0` 时，展示「检测到历史对话记录（N 轮）」空状态引导卡片与「一键回溯补图」按钮（支持「暂不」收起）；
+     - 修复历史对话无参回退与 Prompt 防写串：指令明确要求 AI 严格使用当前对话自身 `Conversation ID`；当处于 `fallback` 历史导图时在顶部展示可关闭的回溯提示条，并在历史导图切换器下拉底部常驻「为左侧当前对话回溯补图」入口。
+  4. 执行全量构建、只读烟雾验证并部署至 `~/.gemini/config/plugins/chat-mindmap/`（本地提交 `4d33e34`）。
 - **验收标准**：
   - 多轮对话中 AI 静默增量维护导图，短确认不产生垃圾节点；
   - 回溯旧话题能自动归类到旧分支；
   - 点击「重整」二次确认后整棵树结构更清晰；
-  - 历史长对话空白导图可看到「一键回溯补图」引导并一键生成初始导图。
+  - 浏览历史长对话时可通过顶部回溯提示条或下拉底部入口一键补图，且不会写串历史会话。
 
-### Step 5：搜索过滤、手动编辑与导出（状态：✅ 已完成并部署）
+### Step 5：搜索过滤、手动编辑与导出（状态：✅ 已完成、部署并提交 `84695c5`）
 - **已完成**：
-  1. 新建 `web/src/components/Toolbar.tsx`：集成视图切换、同步/重整、历史导图切换器、关键词搜索框、可展开状态/星标筛选栏（含命中计数与一键清空）、新增子节点入口及导出菜单（`.md` / 复制 Markdown / `.svg` / `.png` 2x 高清）。
+  1. 新建 `web/src/components/Toolbar.tsx`：集成视图切换、同步/重整、历史导图切换器、关键词搜索框、撤销/重做图标按钮、可展开状态/星标筛选栏（含命中计数与一键清空）、新增子节点入口及导出菜单（`.md` / 复制 Markdown / `.svg` / `.png` 2x 高清）。
   2. 增强 `web/src/components/MindMapCanvas.tsx` 与 `web/src/components/OutlineView.tsx`：接入 `computeFilterSets` 过滤高亮与关键词标亮、双击编辑入口、锁定角标显示，以及双视图拖拽节点更换父节点（防循环检测）。
   3. 增强 `web/src/components/DetailDrawer.tsx`：补齐内联编辑面板（标题、摘要、状态、所属父节点、锁定防覆盖开关）、一键星标切换、新增子节点与非根节点删除子树二次确认，所有手动编辑均标记 `editedBy: 'user'` 并即时调用 `app_save_map` 持久化。
-  4. 完善 `web/src/utils/export.ts`：导出 SVG/PNG 时递归解析 `var(--mm-*)` CSS 变量并内联字体，确保脱离页面后仍精准还原当前主题；大纲视图导出图片时自动切换画布渲染后导出，并新增复制 Markdown 到剪贴板能力。
+  4. 完善导出闭环（`web/src/utils/export.ts`、`server/src/index.ts`、`web/src/App.tsx`）：
+     - 导出 SVG/PNG 时递归解析 `var(--mm-*)` CSS 变量并内联字体，大纲视图导出图片时自动切画布渲染后导出；
+     - 服务端新增 `app-only` 工具 `app_export_file`，绕过隔离 iframe 下载限制直接原子写入 `~/Downloads/chat-mindmap/`（不可写时回退插件数据目录），前端展示完整保存路径并支持「复制」路径与对 `.md`/`.svg` 的「打开」侧边栏预览；优化 `.toast` 为圆角自适应卡片。
+  5. 持久化撤销/重做时间线（`server/src/store.ts`、`server/src/index.ts`、`web/src/App.tsx`）：
+     - 按会话在 `${PLUGIN_DATA}/timelines/<id>.json` 持久化 25 步 `past`/`future` 历史栈，新增 `app_history_navigate`（`undo` / `redo`）并在各工具返回 `historyState`；
+     - 覆盖手动微调与 AI 更新/重整，前端工具栏提供「返回前一步 / 返回后一步」按钮并支持 `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`（输入框内不拦截）。
+  6. 通过全量构建、服务端持久化/导出/Undo-Redo 烟雾测试，部署并调用 `RefreshMcpServers` 完成 `chat-mindmap_chat-mindmap` 热刷新（本地提交 `84695c5`）。
 - **验收标准**：
   - 搜索高亮与状态/星标过滤准确；
   - 手动编辑（含拖拽换父节点、删除子树）后关闭并重开侧边栏，所有修改完整保留；
-  - 导出的 `.md`、`.svg`、`.png` 文件内容完整、配色与排版清晰可正常打开。
+  - 导出的 `.md`、`.svg`、`.png` 文件真实落盘至 `~/Downloads/chat-mindmap/`，配色与排版清晰可正常打开；
+  - 撤销/重做可跨面板重载精确回退与前进，不丢失步骤。
 
-### Step 6（扩展阶段）：工作空间级跨会话导图（状态：规划中）
+### Step 6（扩展阶段）：工作空间级跨会话导图（状态：✅ 核心闭环已完成并部署）
 - **设计原则**：不阻塞 Step 1–5 主流程；数据结构已预留 `workspacePath`、`parentConversationId`、`tags`。
-- **待做内容**：
-  1. 在 `store.ts` 与前端工具栏中支持 `workspacePath` 归类，增加「当前会话 / 工作空间」双视角切换与会话勾选/标签过滤。
-  2. 支持在工作空间总图中跨会话搜索、筛选星标/待解决，以及按节点来源 `conversationId` 延迟加载对应历史会话原文。
-  3. 按需扩展：`global` 全屏大画布入口、AI 语义融合总图（`merge_workspace_mindmap`）、工作区 Markdown 摘要同步、多选节点上下文拼装器、按状态分组的复盘清单导出（Decision / TODO Log）以及节点快捷 AI 指令菜单。
+- **已完成**：
+  1. **后端工作空间元数据与零 Token 聚合**（`server/src/types.ts`、`server/src/store.ts`、`server/src/index.ts`、`plugin/rules/AGENTS.md`）：
+     - 在 `open_mindmap`、`update_mindmap`、`rebuild_mindmap` 中支持接收并持久化 `workspacePath`、`parentConversationId`、`tags`（含 `_meta` 自动提取与 Windows 路径规范化）；
+     - 扩展 `listMaps()` 返回 `MapSummary`（含 `workspacePath`、`parentConversationId`、`tags`、`issueCount`、`starredCount`）；
+     - 新增 `app_get_workspace_map`（按工作空间聚合多会话导图为虚拟总树，命名空间隔离节点 ID 并保留 `sourceConversationId` / `sourceNodeId`）与 `app_assign_workspace`（一键归类未归类历史会话）。
+  2. **前端双视角切换与跨会话交互**（`web/src/types.ts`、`web/src/components/Toolbar.tsx`、`web/src/components/MindMapCanvas.tsx`、`web/src/components/OutlineView.tsx`、`web/src/components/DetailDrawer.tsx`、`web/src/App.tsx`、`web/src/styles.css`）：
+     - 顶部工具栏新增「会话 / 工作区」双视角分段切换，工作区视角提供工作空间切换器、标签过滤、会话勾选（含全选/仅含待解决）、未归类会话开关与一键归类按钮；
+     - 跨会话画布/大纲复用搜索与状态/星标过滤，展示会话级节点虚线外框、`会话` 徽标与分叉来源标识，并在工作区视角下保持只读总览；
+     - 详情抽屉点击任意会话节点时优先通过 `sourceConversationId` + `turnRefs` 懒加载原会话问答原文，并提供「打开所属会话」一键切回单会话编辑。
+  3. 通过全量构建（`web/dist/index.html` 798.57 kB、`server/dist/index.cjs` 784.7 kB）、跨会话聚合烟雾测试并部署至 `~/.gemini/config/plugins/chat-mindmap/`。
+- **后续按需扩展**：`global` 全屏大画布入口、AI 语义融合总图（`merge_workspace_mindmap`）、工作区 Markdown 摘要同步、多选节点上下文拼装器、按状态分组的复盘清单导出（Decision / TODO Log）以及节点快捷 AI 指令菜单。
 - **验收标准**：
   - 同一工作空间下的多个会话导图可一键汇总展示，也可切回单会话视图；
   - 在工作空间视图中点击不同会话的节点均可正确加载各自原文。

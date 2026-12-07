@@ -25,9 +25,35 @@ export interface MindMapNode {
   turnRefs?: number[];
   fileRefs?: string[];
   sourceConversationId?: string;
+  sourceNodeId?: string;
+  isSessionNode?: boolean;
+  sessionParentConversationId?: string;
   forkedConversations?: ForkRecord[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface MapSummary {
+  conversationId: string;
+  title: string;
+  updatedAt: string;
+  nodeCount: number;
+  workspacePath?: string;
+  parentConversationId?: string;
+  tags?: string[];
+  issueCount?: number;
+  starredCount?: number;
+}
+
+export interface WorkspaceMapResult {
+  workspacePath: string;
+  workspaceLabel: string;
+  document: MindMapDocument;
+  sessions: MapSummary[];
+  availableWorkspaces: string[];
+  allTags: string[];
+  totalSessions: number;
+  includedSessions: number;
 }
 
 export interface MindMapDocument {

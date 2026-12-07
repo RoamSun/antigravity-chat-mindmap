@@ -88,6 +88,23 @@ function extractMetaConversationId(extra?: RequestMetaExtra): string | undefined
   return undefined;
 }
 
+function extractMetaWorkspacePath(extra?: RequestMetaExtra): string | undefined {
+  const meta = extra?._meta;
+  if (!meta) return undefined;
+  const candidates = [
+    meta.workspacePath,
+    meta['com.google.antigravity/workspacePath'],
+    meta.workspaceRoot,
+    meta.cwd,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) {
+      return c.trim();
+    }
+  }
+  return undefined;
+}
+
 function resolveConversation(
   requestedId?: string,
   extra?: RequestMetaExtra,
@@ -254,12 +271,19 @@ server.registerTool(
     inputSchema: {
       conversationId: z.string().optional().describe('可选，指定对话 ID'),
       title: z.string().optional().describe('可选，初始化导图标题'),
+      workspacePath: z.string().optional().describe('可选，当前所属工作空间路径'),
+      parentConversationId: z.string().optional().describe('可选，分叉来源会话 ID'),
+      tags: z.array(z.string()).optional().describe('可选，会话主题标签'),
     },
     _meta: AUX_PANE_META,
   },
-  async ({ conversationId, title }, extra) => {
+  async ({ conversationId, title, workspacePath, parentConversationId, tags }, extra) => {
     const { convId, resolvedBy } = resolveConversation(conversationId, extra, 'explicit');
-    const doc = store.getOrCreateMap(convId, title);
+    const doc = store.getOrCreateMap(convId, title, {
+      workspacePath: workspacePath ?? extractMetaWorkspacePath(extra),
+      parentConversationId,
+      tags,
+    });
     return {
       content: [{ type: 'text', text: summarizeDoc(doc) }],
       structuredContent: {
@@ -283,6 +307,9 @@ server.registerTool(
     inputSchema: {
       conversationId: z.string().optional().describe('当前对话 ID（可从上下文获取）'),
       title: z.string().optional().describe('可选，更新导图根主题标题'),
+      workspacePath: z.string().optional().describe('可选，当前所属工作空间路径'),
+      parentConversationId: z.string().optional().describe('可选，分叉来源会话 ID'),
+      tags: z.array(z.string()).optional().describe('可选，会话主题标签'),
       operations: z
         .array(operationSchema)
         .min(1)
@@ -290,9 +317,13 @@ server.registerTool(
     },
     _meta: MODEL_AUX_PANE_META,
   },
-  async ({ conversationId, title, operations }, extra) => {
+  async ({ conversationId, title, workspacePath, parentConversationId, tags, operations }, extra) => {
     const { convId, resolvedBy } = resolveConversation(conversationId, extra, 'explicit');
-    const doc = store.applyOperations(convId, operations as MindMapOperation[], title);
+    const doc = store.applyOperations(convId, operations as MindMapOperation[], title, {
+      workspacePath: workspacePath ?? extractMetaWorkspacePath(extra),
+      parentConversationId,
+      tags,
+    });
     return {
       content: [{ type: 'text', text: summarizeDoc(doc) }],
       structuredContent: {
@@ -315,6 +346,9 @@ server.registerTool(
     inputSchema: {
       conversationId: z.string().optional().describe('当前对话 ID'),
       title: z.string().describe('本次对话的总主题标题（建议 <= 12 字）'),
+      workspacePath: z.string().optional().describe('可选，当前所属工作空间路径'),
+      parentConversationId: z.string().optional().describe('可选，分叉来源会话 ID'),
+      tags: z.array(z.string()).optional().describe('可选，会话主题标签'),
       nodes: z
         .array(
           z.object({
@@ -332,9 +366,13 @@ server.registerTool(
     },
     _meta: MODEL_AUX_PANE_META,
   },
-  async ({ conversationId, title, nodes }, extra) => {
+  async ({ conversationId, title, workspacePath, parentConversationId, tags, nodes }, extra) => {
     const { convId, resolvedBy } = resolveConversation(conversationId, extra, 'explicit');
-    const doc = store.rebuildMap(convId, title, nodes);
+    const doc = store.rebuildMap(convId, title, nodes, {
+      workspacePath: workspacePath ?? extractMetaWorkspacePath(extra),
+      parentConversationId,
+      tags,
+    });
     return {
       content: [{ type: 'text', text: `已全量重整${summarizeDoc(doc)}` }],
       structuredContent: {
@@ -566,6 +604,79 @@ server.registerTool(
         transcriptMeta: getTranscriptMeta(convId),
         historyState: result.historyState,
         changed: result.changed,
+      },
+    };
+  },
+);
+
+// 10. app_get_workspace_map (app-only)
+server.registerTool(
+  'app_get_workspace_map',
+  {
+    title: 'Get Workspace Aggregated MindMap',
+    description:
+      'Aggregate all conversation mind maps in a workspace into a unified tree without extra tokens (app-only).',
+    inputSchema: {
+      workspacePath: z.string().optional(),
+      allWorkspaces: z.boolean().optional(),
+      includedConversationIds: z.array(z.string()).optional(),
+      tags: z.array(z.string()).optional(),
+      includeUncategorized: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (
+    { workspacePath, allWorkspaces, includedConversationIds, tags, includeUncategorized },
+    extra,
+  ) => {
+    const isAll = Boolean(allWorkspaces) || workspacePath === '__ALL__';
+    const result = store.buildWorkspaceMap({
+      workspacePath: isAll ? undefined : workspacePath ?? extractMetaWorkspacePath(extra),
+      allWorkspaces: isAll,
+      includedConversationIds,
+      tags,
+      includeUncategorized,
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `工作空间「${result.workspaceLabel}」已聚合 ${result.includedSessions}/${result.totalSessions} 个会话。`,
+        },
+      ],
+      structuredContent: {
+        ...result,
+        maps: store.listMaps(),
+      },
+    };
+  },
+);
+
+// 11. app_assign_workspace (app-only)
+server.registerTool(
+  'app_assign_workspace',
+  {
+    title: 'Assign Conversations to Workspace',
+    description: 'Assign uncategorized or selected conversations to a workspacePath (app-only).',
+    inputSchema: {
+      conversationIds: z.array(z.string()).min(1),
+      workspacePath: z.string().min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationIds, workspacePath }) => {
+    const updatedCount = store.assignWorkspace(conversationIds, workspacePath);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `已将 ${updatedCount} 个会话归类到工作空间：${workspacePath}`,
+        },
+      ],
+      structuredContent: {
+        updatedCount,
+        workspacePath,
+        maps: store.listMaps(),
       },
     };
   },

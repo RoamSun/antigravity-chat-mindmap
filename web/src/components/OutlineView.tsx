@@ -235,6 +235,19 @@ export default function OutlineView({
 
             <div className="outline-body">
               <div className="outline-title-row">
+                {node.isSessionNode && (
+                  <span className="session-node-badge" title="跨会话聚合中的会话根节点">
+                    会话
+                  </span>
+                )}
+                {node.sessionParentConversationId && (
+                  <span
+                    className="session-fork-badge"
+                    title={`分叉自会话 ${node.sessionParentConversationId}`}
+                  >
+                    <GitFork size={10} />
+                  </span>
+                )}
                 <span className="outline-label">{renderHighlighted(node.label, searchQuery)}</span>
 
                 {node.starred && (

@@ -8,6 +8,7 @@
 - **日常对话默认使用 `update_mindmap`**：仅传新增或变更的操作（`add` / `update` / `move` / `delete`），禁止每次全量覆盖。
 - **仅在需要全局重构时使用 `rebuild_mindmap`**：例如用户点击「全量重整」「一键回溯补图」，或导图分支已严重混乱时。
 - **必须显式传递 `conversationId`**：每次调用上述工具时，优先从当前上下文获取真实的 `Conversation ID` 并填入 `conversationId` 参数，避免服务端误写入其他历史会话。
+- **附带工作空间与标签元数据**：首次或更新时尽量传入当前工作区根路径 `workspacePath`（用于工作空间级跨会话聚合）；若当前会话由分叉产生或有明确主题分类，可一并传入 `parentConversationId` 与 1–3 个简短 `tags`。
 
 ## 2. 触发时机与静默跳过策略
 

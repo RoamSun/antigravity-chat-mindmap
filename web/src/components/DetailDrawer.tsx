@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  ExternalLink,
   GitFork,
   Lock,
   MessageSquarePlus,
@@ -46,9 +47,11 @@ interface DetailDrawerProps {
   conversationId: string;
   capabilities: HostCapabilitiesState;
   isStandalone: boolean;
+  readOnly?: boolean;
   autoEditToken?: number;
   onClose: () => void;
   onSelectNode: (nodeId: string) => void;
+  onOpenSourceConversation?: (conversationId: string, nodeId?: string) => void;
   onFetchTurnDetails: (conversationId: string, turnRefs: number[]) => Promise<TurnFetchResult>;
   onCiteContext: (text: string) => Promise<void>;
   onForkConversation: (
@@ -77,9 +80,11 @@ export default function DetailDrawer({
   conversationId,
   capabilities,
   isStandalone,
+  readOnly = false,
   autoEditToken = 0,
   onClose,
   onSelectNode,
+  onOpenSourceConversation,
   onFetchTurnDetails,
   onCiteContext,
   onForkConversation,
@@ -196,9 +201,10 @@ export default function DetailDrawer({
       };
     }
 
+    const targetConversationId = node.sourceConversationId || conversationId;
     setTurnsLoading(true);
     setTurnError(null);
-    onFetchTurnDetails(conversationId, refs)
+    onFetchTurnDetails(targetConversationId, refs)
       .then((res) => {
         if (cancelled) return;
         setTurnResult(res);
@@ -214,7 +220,7 @@ export default function DetailDrawer({
     return () => {
       cancelled = true;
     };
-  }, [conversationId, node.id, turnRefsKey, onFetchTurnDetails, node.turnRefs]);
+  }, [conversationId, node.id, node.sourceConversationId, turnRefsKey, onFetchTurnDetails, node.turnRefs]);
 
   const buildContextPayload = (extraQuestion?: string): string => {
     const pathLine = ancestors.map((a) => a.label).join(' > ');
@@ -404,31 +410,35 @@ export default function DetailDrawer({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <button
-            type="button"
-            className={`icon-btn icon-only${node.starred ? ' active' : ''}`}
-            title={node.starred ? '取消星标' : '标记为星标'}
-            aria-label={node.starred ? '取消星标' : '标记为星标'}
-            onClick={() => void handleToggleStar()}
-          >
-            <Star
-              size={13}
-              fill={node.starred ? 'var(--mm-star)' : 'none'}
-              color={node.starred ? 'var(--mm-star)' : 'currentColor'}
-            />
-          </button>
-          <button
-            type="button"
-            className={`icon-btn icon-only${editing ? ' active' : ''}`}
-            title={editing ? '收起编辑表单' : '编辑节点'}
-            aria-label={editing ? '收起编辑表单' : '编辑节点'}
-            onClick={() => {
-              setEditing((v) => !v);
-              setShowForkBox(false);
-            }}
-          >
-            <Pencil size={13} />
-          </button>
+          {!readOnly && (
+            <>
+              <button
+                type="button"
+                className={`icon-btn icon-only${node.starred ? ' active' : ''}`}
+                title={node.starred ? '取消星标' : '标记为星标'}
+                aria-label={node.starred ? '取消星标' : '标记为星标'}
+                onClick={() => void handleToggleStar()}
+              >
+                <Star
+                  size={13}
+                  fill={node.starred ? 'var(--mm-star)' : 'none'}
+                  color={node.starred ? 'var(--mm-star)' : 'currentColor'}
+                />
+              </button>
+              <button
+                type="button"
+                className={`icon-btn icon-only${editing ? ' active' : ''}`}
+                title={editing ? '收起编辑表单' : '编辑节点'}
+                aria-label={editing ? '收起编辑表单' : '编辑节点'}
+                onClick={() => {
+                  setEditing((v) => !v);
+                  setShowForkBox(false);
+                }}
+              >
+                <Pencil size={13} />
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="icon-btn icon-only"
@@ -450,6 +460,20 @@ export default function DetailDrawer({
 
       {/* 快捷操作区 */}
       <div className="drawer-actions">
+        {readOnly && node.sourceConversationId && onOpenSourceConversation && (
+          <button
+            type="button"
+            className="icon-btn primary"
+            onClick={() =>
+              onOpenSourceConversation(node.sourceConversationId!, node.sourceNodeId || 'root')
+            }
+            title="切回该节点所属的单会话思维导图视图"
+          >
+            <ExternalLink size={13} />
+            <span>打开所属会话</span>
+          </button>
+        )}
+
         {canCite && (
           <button
             type="button"
@@ -479,17 +503,19 @@ export default function DetailDrawer({
           </button>
         )}
 
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={() => void onAddChildNode(node.id)}
-          title="在此节点下新增一个子节点"
-        >
-          <Plus size={13} />
-          <span>子节点</span>
-        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => void onAddChildNode(node.id)}
+            title="在此节点下新增一个子节点"
+          >
+            <Plus size={13} />
+            <span>子节点</span>
+          </button>
+        )}
 
-        {node.id !== 'root' && (
+        {!readOnly && node.id !== 'root' && (
           <button
             type="button"
             className={`icon-btn${confirmDelete ? ' confirm-warning' : ' danger'}`}
