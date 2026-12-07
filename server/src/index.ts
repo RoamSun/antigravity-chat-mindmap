@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { MindMapStore } from './store.js';
-import { findLatestConversationId, getTurnDetails } from './transcript.js';
+import { findLatestConversationId, getTranscriptMeta, getTurnDetails } from './transcript.js';
 import type { MindMapDocument, MindMapOperation } from './types.js';
 
 const APP_URI = 'ui://chat-mindmap/app.html';
@@ -32,15 +32,44 @@ const htmlPath =
 
 const store = new MindMapStore(dataDir);
 
-function resolveConversationId(requestedId?: string): string {
+type MapResolveSource = 'explicit' | 'fallback' | 'manual';
+
+interface RequestMetaExtra {
+  _meta?: Record<string, unknown>;
+}
+
+function extractMetaConversationId(extra?: RequestMetaExtra): string | undefined {
+  const meta = extra?._meta;
+  if (!meta) return undefined;
+  const candidates = [
+    meta.conversationId,
+    meta['com.google.antigravity/conversationId'],
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) {
+      return c.trim();
+    }
+  }
+  return undefined;
+}
+
+function resolveConversation(
+  requestedId?: string,
+  extra?: RequestMetaExtra,
+  explicitSource: MapResolveSource = 'explicit',
+): { convId: string; resolvedBy: MapResolveSource } {
   if (requestedId && requestedId.trim()) {
-    return requestedId.trim();
+    return { convId: requestedId.trim(), resolvedBy: explicitSource };
+  }
+  const metaId = extractMetaConversationId(extra);
+  if (metaId) {
+    return { convId: metaId, resolvedBy: 'explicit' };
   }
   const lastActive = store.getLastActiveConversationId();
-  if (lastActive) return lastActive;
+  if (lastActive) return { convId: lastActive, resolvedBy: 'fallback' };
   const latestFromBrain = findLatestConversationId();
-  if (latestFromBrain) return latestFromBrain;
-  return 'default';
+  if (latestFromBrain) return { convId: latestFromBrain, resolvedBy: 'fallback' };
+  return { convId: 'default', resolvedBy: 'fallback' };
 }
 
 function readAppHtml(): string {
@@ -193,14 +222,16 @@ server.registerTool(
     },
     _meta: AUX_PANE_META,
   },
-  async ({ conversationId, title }) => {
-    const convId = resolveConversationId(conversationId);
+  async ({ conversationId, title }, extra) => {
+    const { convId, resolvedBy } = resolveConversation(conversationId, extra, 'explicit');
     const doc = store.getOrCreateMap(convId, title);
     return {
       content: [{ type: 'text', text: summarizeDoc(doc) }],
       structuredContent: {
         document: doc,
         maps: store.listMaps(),
+        transcriptMeta: getTranscriptMeta(convId),
+        resolvedBy,
       },
     };
   },
@@ -223,14 +254,16 @@ server.registerTool(
     },
     _meta: MODEL_AUX_PANE_META,
   },
-  async ({ conversationId, title, operations }) => {
-    const convId = resolveConversationId(conversationId);
+  async ({ conversationId, title, operations }, extra) => {
+    const { convId, resolvedBy } = resolveConversation(conversationId, extra, 'explicit');
     const doc = store.applyOperations(convId, operations as MindMapOperation[], title);
     return {
       content: [{ type: 'text', text: summarizeDoc(doc) }],
       structuredContent: {
         document: doc,
         maps: store.listMaps(),
+        transcriptMeta: getTranscriptMeta(convId),
+        resolvedBy,
       },
     };
   },
@@ -262,14 +295,16 @@ server.registerTool(
     },
     _meta: MODEL_AUX_PANE_META,
   },
-  async ({ conversationId, title, nodes }) => {
-    const convId = resolveConversationId(conversationId);
+  async ({ conversationId, title, nodes }, extra) => {
+    const { convId, resolvedBy } = resolveConversation(conversationId, extra, 'explicit');
     const doc = store.rebuildMap(convId, title, nodes);
     return {
       content: [{ type: 'text', text: `已全量重整${summarizeDoc(doc)}` }],
       structuredContent: {
         document: doc,
         maps: store.listMaps(),
+        transcriptMeta: getTranscriptMeta(convId),
+        resolvedBy,
       },
     };
   },
@@ -286,14 +321,16 @@ server.registerTool(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ conversationId }) => {
-    const convId = resolveConversationId(conversationId);
+  async ({ conversationId }, extra) => {
+    const { convId, resolvedBy } = resolveConversation(conversationId, extra, 'manual');
     const doc = store.getOrCreateMap(convId);
     return {
       content: [{ type: 'text', text: summarizeDoc(doc) }],
       structuredContent: {
         document: doc,
         maps: store.listMaps(),
+        transcriptMeta: getTranscriptMeta(convId),
+        resolvedBy,
       },
     };
   },
@@ -363,8 +400,8 @@ server.registerTool(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ conversationId, turnRefs }) => {
-    const convId = resolveConversationId(conversationId);
+  async ({ conversationId, turnRefs }, extra) => {
+    const { convId } = resolveConversation(conversationId, extra);
     const result = getTurnDetails(convId, turnRefs);
     return {
       content: [

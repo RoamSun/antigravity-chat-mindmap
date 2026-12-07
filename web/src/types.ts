@@ -57,6 +57,13 @@ export interface TurnDetail {
   createdAt?: string;
 }
 
+export interface TranscriptMeta {
+  transcriptFound: boolean;
+  totalTurns: number;
+}
+
+export type MapResolveSource = 'explicit' | 'fallback' | 'manual';
+
 export type ViewMode = 'canvas' | 'outline';
 export type StatusFilter = 'all' | NodeStatus;
 

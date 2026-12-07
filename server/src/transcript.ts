@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { TurnDetail } from './types.js';
+import type { TranscriptMeta, TurnDetail } from './types.js';
 
 interface TranscriptEntry {
   step_index?: number;
@@ -158,6 +158,38 @@ export function parseTranscriptTurns(conversationId: string): TurnDetail[] {
   }
 
   return turns;
+}
+
+export function getTranscriptMeta(conversationId: string): TranscriptMeta {
+  const filePath = findTranscriptPath(conversationId);
+  if (!filePath) {
+    return { transcriptFound: false, totalTurns: 0 };
+  }
+
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return { transcriptFound: false, totalTurns: 0 };
+  }
+
+  let totalTurns = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line || !line.includes('"USER_INPUT"')) continue;
+    try {
+      const entry = JSON.parse(line.trim()) as TranscriptEntry;
+      if (entry.type === 'USER_INPUT') {
+        totalTurns += 1;
+      }
+    } catch {
+      // ignore malformed line
+    }
+  }
+
+  return {
+    transcriptFound: true,
+    totalTurns,
+  };
 }
 
 export function getTurnDetails(

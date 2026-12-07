@@ -9,8 +9,12 @@ import {
   ChevronDown,
   Crosshair,
   GitBranch,
+  History,
+  Layers,
   ListTree,
   RefreshCw,
+  Sparkles,
+  X,
 } from 'lucide-react';
 import MindMapCanvas from './components/MindMapCanvas';
 import OutlineView from './components/OutlineView';
@@ -18,15 +22,25 @@ import DetailDrawer, {
   type HostCapabilitiesState,
   type TurnFetchResult,
 } from './components/DetailDrawer';
-import type { MapSummary, MindMapDocument, MindMapNode, ViewMode } from './types';
+import type {
+  MapResolveSource,
+  MapSummary,
+  MindMapDocument,
+  MindMapNode,
+  TranscriptMeta,
+  ViewMode,
+} from './types';
 import { MOCK_DOCUMENT, MOCK_TURNS } from './mockData';
 import { buildNodeMap, getAncestorPath } from './utils/tree';
 
 type ConnectionState = 'connecting' | 'connected' | 'standalone';
+type AiActionType = 'sync' | 'rebuild' | 'backfill';
 
 interface ToolPayload {
   document?: MindMapDocument;
   maps?: MapSummary[];
+  transcriptMeta?: TranscriptMeta;
+  resolvedBy?: MapResolveSource;
 }
 
 function extractPayload(result: unknown): ToolPayload | null {
@@ -84,6 +98,9 @@ export default function App() {
   const turnCacheRef = useRef<Map<string, TurnFetchResult>>(new Map());
   const highlightTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const rebuildConfirmTimerRef = useRef<number | null>(null);
+  const aiPendingTimerRef = useRef<number | null>(null);
+  const aiActionPendingRef = useRef<AiActionType | null>(null);
 
   const [connState, setConnState] = useState<ConnectionState>('connecting');
   const [capabilities, setCapabilities] = useState<HostCapabilitiesState>({
@@ -95,6 +112,9 @@ export default function App() {
 
   const [doc, setDoc] = useState<MindMapDocument | null>(null);
   const [maps, setMaps] = useState<MapSummary[]>([]);
+  const [transcriptMeta, setTranscriptMeta] = useState<TranscriptMeta | null>(null);
+  const [resolvedBy, setResolvedBy] = useState<MapResolveSource | null>(null);
+  const [dismissedFallbackBanner, setDismissedFallbackBanner] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<ViewMode>('canvas');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
@@ -108,9 +128,14 @@ export default function App() {
   const [focusTrigger, setFocusTrigger] = useState<number>(0);
 
   const [loading, setLoading] = useState<boolean>(false);
+  const [aiActionPending, setAiActionPending] = useState<AiActionType | null>(null);
+  aiActionPendingRef.current = aiActionPending;
+  const [confirmRebuild, setConfirmRebuild] = useState<boolean>(false);
+  const [dismissedGuideConvId, setDismissedGuideConvId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState<boolean>(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
+  const rebuildBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!switcherOpen) return;
@@ -131,6 +156,34 @@ export default function App() {
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [switcherOpen]);
+
+  useEffect(() => {
+    if (!confirmRebuild) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (rebuildBtnRef.current && !rebuildBtnRef.current.contains(e.target as Node)) {
+        setConfirmRebuild(false);
+        if (rebuildConfirmTimerRef.current !== null) {
+          window.clearTimeout(rebuildConfirmTimerRef.current);
+          rebuildConfirmTimerRef.current = null;
+        }
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setConfirmRebuild(false);
+        if (rebuildConfirmTimerRef.current !== null) {
+          window.clearTimeout(rebuildConfirmTimerRef.current);
+          rebuildConfirmTimerRef.current = null;
+        }
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [confirmRebuild]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -154,6 +207,7 @@ export default function App() {
       setUpdatedNodeIds(new Set());
       setSelectedNodeId(null);
       setCollapsedIds(new Set());
+      setConfirmRebuild(false);
       return;
     }
 
@@ -237,8 +291,25 @@ export default function App() {
     mcpApp.ontoolresult = (result) => {
       if (disposed) return;
       const payload = extractPayload(result);
+      if (payload?.transcriptMeta) {
+        setTranscriptMeta(payload.transcriptMeta);
+      }
+      if (payload?.resolvedBy) {
+        setResolvedBy(payload.resolvedBy);
+        if (payload.resolvedBy === 'explicit') {
+          setDismissedFallbackBanner(false);
+        }
+      }
       if (payload?.document) {
         applyIncomingDocument(payload.document);
+        if (aiActionPendingRef.current) {
+          setAiActionPending(null);
+          if (aiPendingTimerRef.current !== null) {
+            window.clearTimeout(aiPendingTimerRef.current);
+            aiPendingTimerRef.current = null;
+          }
+          showToast('思维导图已同步更新');
+        }
       }
       if (payload?.maps) {
         setMaps(payload.maps);
@@ -263,6 +334,10 @@ export default function App() {
           nodeCount: MOCK_DOCUMENT.nodes.length,
         },
       ]);
+      setTranscriptMeta({
+        transcriptFound: true,
+        totalTurns: Object.keys(MOCK_TURNS).length,
+      });
       return () => {
         disposed = true;
       };
@@ -295,6 +370,8 @@ export default function App() {
       disposed = true;
       if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (rebuildConfirmTimerRef.current !== null) window.clearTimeout(rebuildConfirmTimerRef.current);
+      if (aiPendingTimerRef.current !== null) window.clearTimeout(aiPendingTimerRef.current);
     };
   }, [applyHostContext, applyIncomingDocument, showToast]);
 
@@ -309,6 +386,15 @@ export default function App() {
           arguments: targetConversationId ? { conversationId: targetConversationId } : {},
         });
         const payload = extractPayload(result);
+        if (payload?.transcriptMeta) {
+          setTranscriptMeta(payload.transcriptMeta);
+        }
+        if (payload?.resolvedBy) {
+          setResolvedBy(payload.resolvedBy);
+          if (payload.resolvedBy === 'explicit') {
+            setDismissedFallbackBanner(false);
+          }
+        }
         if (payload?.document) {
           applyIncomingDocument(payload.document);
         }
@@ -323,6 +409,100 @@ export default function App() {
     },
     [capabilities.serverTools, applyIncomingDocument, showToast],
   );
+
+  const dispatchAiPrompt = useCallback(
+    async (action: AiActionType, promptText: string, toastText: string) => {
+      if (rebuildConfirmTimerRef.current !== null) {
+        window.clearTimeout(rebuildConfirmTimerRef.current);
+        rebuildConfirmTimerRef.current = null;
+      }
+      setConfirmRebuild(false);
+
+      if (connState === 'standalone') {
+        showToast(`本地预览：${toastText}`);
+        return;
+      }
+      if (!appRef.current || !capabilities.message) {
+        showToast('当前宿主不支持向对话发送消息');
+        return;
+      }
+      if (aiActionPendingRef.current) {
+        return;
+      }
+
+      setAiActionPending(action);
+      if (aiPendingTimerRef.current !== null) {
+        window.clearTimeout(aiPendingTimerRef.current);
+      }
+      aiPendingTimerRef.current = window.setTimeout(() => {
+        setAiActionPending(null);
+        aiPendingTimerRef.current = null;
+      }, 45000);
+
+      try {
+        const sendRes = await appRef.current.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: promptText }],
+        } as Parameters<McpApp['sendMessage']>[0]);
+
+        if (sendRes?.isError) {
+          setAiActionPending(null);
+          if (aiPendingTimerRef.current !== null) {
+            window.clearTimeout(aiPendingTimerRef.current);
+            aiPendingTimerRef.current = null;
+          }
+          showToast('指令发送被宿主拒绝');
+          return;
+        }
+        showToast(toastText);
+      } catch (err) {
+        setAiActionPending(null);
+        if (aiPendingTimerRef.current !== null) {
+          window.clearTimeout(aiPendingTimerRef.current);
+          aiPendingTimerRef.current = null;
+        }
+        showToast(`发送指令失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [connState, capabilities.message, showToast],
+  );
+
+  const handleSyncClick = useCallback(() => {
+    const prompt =
+      '请结合你当前所在对话的上下文，检查尚未写入思维导图的新话题、关键结论、待解决问题或遗漏轮次，严格使用你当前对话自身的 Conversation ID（从系统上下文获取，不要使用侧边栏可能展示的其他历史会话 ID）调用 update_mindmap 执行增量补充与状态更新（标题 ≤12 字、摘要 ≤50 字、准确填写 turnRefs，不要覆盖我手动修改或锁定的节点）。';
+    void dispatchAiPrompt('sync', prompt, '已向当前对话发送增量同步指令');
+  }, [dispatchAiPrompt]);
+
+  const handleRebuildClick = useCallback(() => {
+    if (aiActionPendingRef.current) return;
+    if (!confirmRebuild) {
+      setConfirmRebuild(true);
+      if (rebuildConfirmTimerRef.current !== null) {
+        window.clearTimeout(rebuildConfirmTimerRef.current);
+      }
+      rebuildConfirmTimerRef.current = window.setTimeout(() => {
+        setConfirmRebuild(false);
+        rebuildConfirmTimerRef.current = null;
+      }, 4000);
+      return;
+    }
+
+    const prompt =
+      '请梳理你当前所在对话的全部核心脉络，按语义主题重新归纳为 3–4 层清晰结构（同级超过 6 个子节点请抽象分组），严格使用你当前对话自身的 Conversation ID（从系统上下文获取，不要使用侧边栏可能展示的其他历史会话 ID）调用 rebuild_mindmap 执行全量重整。要求标题 ≤12 字、摘要 ≤50 字、准确填写 turnRefs，并尽量保留原有关键节点 ID 以维护分叉记录与用户手改内容。';
+    void dispatchAiPrompt('rebuild', prompt, '已发送全量重整指令，等待 AI 重新梳理');
+  }, [confirmRebuild, dispatchAiPrompt]);
+
+  const handleBackfillClick = useCallback(() => {
+    const isCurrentEmptyWithTurns =
+      Boolean(doc && doc.nodes.length <= 1) &&
+      resolvedBy !== 'fallback' &&
+      Boolean(transcriptMeta && transcriptMeta.totalTurns > 0);
+    const turnsPrefix = isCurrentEmptyWithTurns
+      ? `当前对话已有 ${transcriptMeta?.totalTurns ?? 0} 轮历史记录但思维导图尚未生成，`
+      : '';
+    const prompt = `${turnsPrefix}请回溯你当前所在对话的全部历史消息（如有需要可结合本会话的 transcript 日志），按语义主题归纳为 3–4 层清晰结构，严格使用你当前对话自身的 Conversation ID（从系统上下文获取，不要沿用侧边栏当前展示的历史会话 ID）调用 rebuild_mindmap 一次性生成本对话的思维导图（标题 ≤12 字、摘要 ≤50 字、为每个节点标注准确的 1-based turnRefs）。`;
+    void dispatchAiPrompt('backfill', prompt, '已发送历史回溯补图指令');
+  }, [doc, resolvedBy, transcriptMeta, dispatchAiPrompt]);
 
   const handleToggleCollapse = useCallback((nodeId: string) => {
     setCollapsedIds((prev) => {
@@ -513,6 +693,10 @@ export default function App() {
     ];
   }, [doc, maps]);
 
+  const isMapEmpty = Boolean(doc && doc.nodes.length <= 1);
+  const canSendAiMessage = connState === 'standalone' || capabilities.message;
+  const aiBusy = Boolean(aiActionPending);
+
   return (
     <div className="app-shell">
       {toast && <div className="toast">{toast}</div>}
@@ -539,31 +723,70 @@ export default function App() {
             </button>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+          <div className="toolbar-actions">
             <button
               type="button"
-              className={`icon-btn${autoFollow ? ' active' : ''}`}
+              className="icon-btn"
+              onClick={handleSyncClick}
+              disabled={aiBusy || !canSendAiMessage}
+              title={
+                canSendAiMessage
+                  ? '一键同步：让 AI 增量补齐当前对话遗漏节点'
+                  : '当前宿主不支持向对话发送消息'
+              }
+            >
+              <Sparkles size={12} className={aiActionPending === 'sync' ? 'spin' : undefined} />
+              <span>{aiActionPending === 'sync' ? '同步中' : '同步'}</span>
+            </button>
+
+            <button
+              ref={rebuildBtnRef}
+              type="button"
+              className={`icon-btn${confirmRebuild ? ' confirm-warning' : ''}`}
+              onClick={handleRebuildClick}
+              disabled={aiBusy || !canSendAiMessage}
+              title={
+                !canSendAiMessage
+                  ? '当前宿主不支持向对话发送消息'
+                  : confirmRebuild
+                    ? '再次点击确认执行全量重整（服务端会自动保留历史快照）'
+                    : '全量重整：让 AI 重新归纳整棵思维导图结构'
+              }
+            >
+              <Layers size={12} className={aiActionPending === 'rebuild' ? 'spin' : undefined} />
+              <span>
+                {aiActionPending === 'rebuild'
+                  ? '重整中'
+                  : confirmRebuild
+                    ? '确认重整?'
+                    : '重整'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className={`icon-btn icon-only${autoFollow ? ' active' : ''}`}
               onClick={() => setAutoFollow((v) => !v)}
+              aria-label={autoFollow ? '关闭增量更新自动居中' : '开启增量更新自动居中'}
               title={
                 autoFollow
                   ? '增量更新自动居中已开启（点击关闭）'
                   : '增量更新自动居中已关闭（点击开启）'
               }
             >
-              <Crosshair size={12} />
-              <span>跟随</span>
+              <Crosshair size={13} />
             </button>
 
             {capabilities.serverTools && (
               <button
                 type="button"
-                className="icon-btn"
+                className="icon-btn icon-only"
                 onClick={() => loadMapById(doc?.conversationId)}
                 disabled={loading}
-                title="从服务端同步最新导图"
+                aria-label="从服务端刷新导图"
+                title="从服务端重新拉取最新导图"
               >
-                <RefreshCw size={12} />
-                <span>{loading ? '同步中' : '刷新'}</span>
+                <RefreshCw size={13} className={loading ? 'spin' : undefined} />
               </button>
             )}
           </div>
@@ -637,10 +860,59 @@ export default function App() {
                   在其他对话打开导图后可在此快速切换
                 </div>
               )}
+              <div className="map-switcher-actions">
+                <button
+                  type="button"
+                  className="map-switcher-action-btn"
+                  disabled={aiBusy || !canSendAiMessage}
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    handleBackfillClick();
+                  }}
+                >
+                  <History size={13} className={aiActionPending === 'backfill' ? 'spin' : undefined} />
+                  <span>
+                    {aiActionPending === 'backfill' ? '正在回溯补图...' : '为左侧当前对话回溯补图'}
+                  </span>
+                </button>
+              </div>
             </div>
           )}
         </div>
       </div>
+
+      {doc && !isMapEmpty && resolvedBy === 'fallback' && !dismissedFallbackBanner && (
+        <div className="fallback-banner" role="region" aria-label="历史导图回溯提示">
+          <div className="fallback-banner-main">
+            <History size={13} style={{ color: 'var(--mm-accent)', flexShrink: 0 }} />
+            <span>当前为上次浏览的历史导图，若与左侧对话不符可一键生成</span>
+          </div>
+          <div className="fallback-banner-actions">
+            <button
+              type="button"
+              className="fallback-banner-btn"
+              onClick={handleBackfillClick}
+              disabled={aiBusy || !canSendAiMessage}
+              title={
+                canSendAiMessage
+                  ? '让左侧当前对话的 AI 回溯整段历史并生成专属导图'
+                  : '当前宿主不支持向对话发送消息'
+              }
+            >
+              {aiActionPending === 'backfill' ? '补图中' : '回溯补图'}
+            </button>
+            <button
+              type="button"
+              className="empty-guide-close"
+              onClick={() => setDismissedFallbackBanner(true)}
+              aria-label="关闭提示"
+              title="暂不提示"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 主视图区 */}
       <div className="main-area">
@@ -671,6 +943,58 @@ export default function App() {
             newNodeIds={newNodeIds}
             updatedNodeIds={updatedNodeIds}
           />
+        )}
+
+        {doc && isMapEmpty && dismissedGuideConvId !== doc.conversationId && (
+          transcriptMeta && transcriptMeta.totalTurns > 0 ? (
+            <div className="empty-guide-card" role="region" aria-label="历史对话补图引导">
+              <div className="empty-guide-header">
+                <div className="empty-guide-title">
+                  <History size={14} style={{ color: 'var(--mm-accent)', flexShrink: 0 }} />
+                  <span>检测到历史对话记录</span>
+                </div>
+                <button
+                  type="button"
+                  className="empty-guide-close"
+                  onClick={() => setDismissedGuideConvId(doc.conversationId)}
+                  aria-label="收起补图引导"
+                  title="暂不显示"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+              <div className="empty-guide-desc">
+                当前对话已有 <strong>{transcriptMeta.totalTurns}</strong> 轮记录，但思维导图尚未生成。
+              </div>
+              <div className="empty-guide-actions">
+                <button
+                  type="button"
+                  className="icon-btn primary"
+                  onClick={handleBackfillClick}
+                  disabled={aiBusy || !canSendAiMessage}
+                  title={
+                    canSendAiMessage
+                      ? '让 AI 回溯整段历史对话并生成初始思维导图'
+                      : '当前宿主不支持向对话发送消息'
+                  }
+                >
+                  <Sparkles size={12} className={aiActionPending === 'backfill' ? 'spin' : undefined} />
+                  <span>{aiActionPending === 'backfill' ? '正在回溯补图...' : '一键回溯补图'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setDismissedGuideConvId(doc.conversationId)}
+                >
+                  暂不
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="empty-fresh-banner">
+              对话展开后，AI 会自动在此增量梳理核心话题与结论
+            </div>
+          )
         )}
       </div>
 

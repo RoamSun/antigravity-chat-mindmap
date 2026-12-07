@@ -83,3 +83,8 @@ export interface TurnDetail {
   assistantMessage: string;
   createdAt?: string;
 }
+
+export interface TranscriptMeta {
+  transcriptFound: boolean;
+  totalTurns: number;
+}

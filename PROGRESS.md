@@ -37,19 +37,19 @@
 | 插件清单 | `plugin/plugin.json` | ✅ 已完成 | 插件名 `chat-mindmap`，含 `logo` 与 `suggestedPrompts` |
 | 插件清单 | `plugin/mcp_config.json` | ✅ 已完成 | 启动 `node ${PLUGIN_ROOT}/server/dist/index.cjs --data-dir=${PLUGIN_DATA} --html-path=${PLUGIN_ROOT}/web/dist/index.html` |
 | 插件资源 | `plugin/assets/logo.svg` | ✅ 已完成 | 128×128 矢量图标 |
-| 规则文件 | `plugin/rules/AGENTS.md` | ⏳ 待创建 | Step 4 创建（AI 自动增量更新规则） |
+| 规则文件 | `plugin/rules/AGENTS.md` | ✅ Step 4 已完成 | AI 自动增量更新、防膨胀与重整约束规则（无 frontmatter 纯 Markdown） |
 | 服务端 | `server/package.json`, `tsconfig.json` | ✅ 已完成 | 依赖已安装（`@modelcontextprotocol/sdk`, `zod`, `esbuild`） |
-| 服务端 | `server/src/types.ts` | ✅ 已完成 | 核心数据 Schema 与操作类型定义 |
+| 服务端 | `server/src/types.ts` | ✅ Step 4 已更新 | 核心数据 Schema、操作类型与 `TranscriptMeta` 定义 |
 | 服务端 | `server/src/store.ts` | ✅ 已完成 | `${PLUGIN_DATA}/maps/*.json` 原子读写、增量 `applyOperations`、`rebuildMap`、`recordFork` |
-| 服务端 | `server/src/transcript.ts` | ✅ 已完成 | 解析 `transcript_full.jsonl` / `transcript.jsonl` 与自动发现最新对话 ID |
-| 服务端 | `server/src/index.ts` | ✅ 已完成 | 已注册 `ui://chat-mindmap/app.html` 及全部 7 个 MCP Tools |
+| 服务端 | `server/src/transcript.ts` | ✅ Step 4 已更新 | 解析 `transcript_full.jsonl` / `transcript.jsonl`、自动发现最新对话 ID 与 `getTranscriptMeta` 轮次统计 |
+| 服务端 | `server/src/index.ts` | ✅ Step 4 已更新 | 已注册 `ui://chat-mindmap/app.html` 及全部 7 个 MCP Tools，返回携带 `transcriptMeta` |
 | 前端配置 | `web/package.json`, `tsconfig.json`, `vite.config.ts`, `index.html` | ✅ 已完成 | 依赖已安装（React 19, `d3-hierarchy`, `lucide-react`, `@modelcontextprotocol/ext-apps`, `vite-plugin-singlefile`） |
-| 前端基础 | `web/src/types.ts` | ✅ 已完成 | 前端类型与节点状态配色元数据 |
+| 前端基础 | `web/src/types.ts` | ✅ Step 4 已更新 | 前端类型、`TranscriptMeta` 与节点状态配色元数据 |
 | 前端基础 | `web/src/mockData.ts` | ✅ 已完成 | `vite dev` 本地独立预览用的 Mock 导图与轮次数据 |
 | 前端基础 | `web/src/utils/tree.ts` | ✅ 已完成 | 树索引、祖先路径、防循环检测、搜索与过滤集合计算、子树删除 |
 | 前端基础 | `web/src/utils/export.ts` | ✅ 已完成 | Markdown / SVG / PNG（2x 高清）导出工具 |
-| 前端样式 | `web/src/styles.css` | ✅ 已完成 | 适配 350–550px 侧边栏与 Antigravity 深浅主题变量 |
-| 前端入口 | `web/src/main.tsx`, `web/src/App.tsx` | ✅ Step 3 已完成 | 已集成双视图切换、历史导图切换器、增量跟随、原文加载与引用/分叉闭环 |
+| 前端样式 | `web/src/styles.css` | ✅ Step 4 已更新 | 适配 350–550px 侧边栏、深浅主题、二次确认警示态与回溯补图空状态卡片 |
+| 前端入口 | `web/src/main.tsx`, `web/src/App.tsx` | ✅ Step 4 已完成 | 已集成双视图切换、历史导图切换器、「同步/重整」指令按钮、历史回溯空状态引导与引用/分叉闭环 |
 | 前端组件 | `web/src/components/*.tsx` | ✅ Step 3 已完成 | 已创建 `MindMapCanvas.tsx`、`OutlineView.tsx`、`DetailDrawer.tsx`、`MarkdownText.tsx`（`Toolbar.tsx` 留待 Step 5） |
 
 ---
@@ -92,15 +92,19 @@
   - 「引用续聊」在输入框挂起上下文胶囊；
   - 「分叉新对话」在当前项目拉起新对话，且原节点显示分叉标记。
 
-### Step 4：AI 自动更新规则联动（状态：待开发）
-- **待做内容**：
-  1. 创建 `plugin/rules/AGENTS.md`（无 frontmatter，明确触发时机、跳过寒暄、不打断多步工具链、12字标题/50字摘要/3–4层深度防膨胀、禁止塞入原文）。
-  2. 在顶部工具栏增加「一键同步」与「全量重整」按钮，并在导图为空但检测到历史 `transcript` 轮次时展示「一键回溯补图」空状态引导按钮（通过 `app.sendMessage` 触发，受 `hostCapabilities.message` 门控）。
-  3. 构建并重新部署。
+### Step 4：AI 自动更新规则联动（状态：✅ 已完成并部署）
+- **已完成**：
+  1. 创建 `plugin/rules/AGENTS.md`（纯 Markdown 无 frontmatter）：明确 `conversationId` 显式绑定、收尾阶段单次增量触发、短确认跳过、不打断多步工具链、旧话题归类、`12 字标题 / 50 字摘要 / 3–4 层 / 同级 ≤6 节点` 防膨胀、严禁塞入大段原文（仅传 `turnRefs`）以及保护用户修改节点与静默回复约定。
+  2. 服务端轻量增强：在 `server/src/transcript.ts` 新增 `getTranscriptMeta()` 仅统计 `USER_INPUT` 轮次数；在 `server/src/index.ts` 的 `open_mindmap`、`update_mindmap`、`rebuild_mindmap`、`app_get_map` 返回的 `structuredContent` 中附带 `transcriptMeta`。
+  3. 前端联动（`web/src/App.tsx`、`web/src/styles.css`、`web/src/types.ts`）：
+     - 顶部工具栏「跟随」「刷新」精简为纯图标按钮，右侧并排提供「同步」（AI 增量补漏）与「重整」（带 4 秒超时与外部点击/Esc 取消的「确认重整?」二次轻确认），受 `hostCapabilities.message` 门控并带进行中防连点状态；
+     - 当导图仅含根节点且检测到 `transcriptMeta.totalTurns > 0` 时，展示「检测到历史对话记录（N 轮）」空状态引导卡片与「一键回溯补图」按钮（支持「暂不」收起）；全新空白对话则展示轻量提示条。
+  4. 执行全量构建与只读烟雾验证，并部署至 `~/.gemini/config/plugins/chat-mindmap/`。
 - **验收标准**：
   - 多轮对话中 AI 静默增量维护导图，短确认不产生垃圾节点；
   - 回溯旧话题能自动归类到旧分支；
-  - 点击「重整」后整棵树结构更清晰。
+  - 点击「重整」二次确认后整棵树结构更清晰；
+  - 历史长对话空白导图可看到「一键回溯补图」引导并一键生成初始导图。
 
 ### Step 5：搜索过滤、手动编辑与导出（状态：待开发）
 - **待做内容**：
