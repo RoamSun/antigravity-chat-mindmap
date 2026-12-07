@@ -16,8 +16,56 @@ interface TranscriptEntry {
   tool_calls?: unknown[];
 }
 
+const MAX_CACHED_TRANSCRIPTS = 16;
+
+interface CachedMeta {
+  filePath: string;
+  mtimeMs: number;
+  size: number;
+  totalTurns: number;
+}
+
+interface CachedTurns {
+  filePath: string;
+  mtimeMs: number;
+  size: number;
+  turns: TurnDetail[];
+}
+
+const metaCache = new Map<string, CachedMeta>();
+const turnsCache = new Map<string, CachedTurns>();
+
 function getBrainRoot(): string {
-  return path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  return (
+    process.env.CHAT_MINDMAP_BRAIN_DIR ||
+    path.join(os.homedir(), '.gemini', 'antigravity', 'brain')
+  );
+}
+
+/**
+ * 校验 conversationId 合法性并解析日志目录，防止路径穿越越出 brain 根目录。
+ */
+export function resolveSafeLogsDir(
+  conversationId: string,
+  brainRoot = getBrainRoot(),
+): string | null {
+  const trimmed = (conversationId || '').trim();
+  if (
+    !trimmed ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('..') ||
+    !/^[a-zA-Z0-9._-]+$/.test(trimmed)
+  ) {
+    return null;
+  }
+  const rootResolved = path.resolve(brainRoot);
+  const convDir = path.resolve(rootResolved, trimmed);
+  const rootPrefix = rootResolved.endsWith(path.sep) ? rootResolved : `${rootResolved}${path.sep}`;
+  if (!convDir.startsWith(rootPrefix)) {
+    return null;
+  }
+  return path.join(convDir, '.system_generated', 'logs');
 }
 
 function cleanUserMessage(raw: string): string {
@@ -50,11 +98,25 @@ function extractAssistantText(entry: TranscriptEntry): string {
 }
 
 export function findTranscriptPath(conversationId: string): string | null {
-  const logsDir = path.join(getBrainRoot(), conversationId, '.system_generated', 'logs');
+  const logsDir = resolveSafeLogsDir(conversationId);
+  if (!logsDir) return null;
   const fullPath = path.join(logsDir, 'transcript_full.jsonl');
   if (fs.existsSync(fullPath)) return fullPath;
   const compactPath = path.join(logsDir, 'transcript.jsonl');
   if (fs.existsSync(compactPath)) return compactPath;
+  return null;
+}
+
+/**
+ * 统计轮次元数据时优先选择体积更小的 transcript.jsonl，回退 transcript_full.jsonl。
+ */
+function findMetaTranscriptPath(conversationId: string): string | null {
+  const logsDir = resolveSafeLogsDir(conversationId);
+  if (!logsDir) return null;
+  const compactPath = path.join(logsDir, 'transcript.jsonl');
+  if (fs.existsSync(compactPath)) return compactPath;
+  const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+  if (fs.existsSync(fullPath)) return fullPath;
   return null;
 }
 
@@ -68,23 +130,26 @@ export function findLatestConversationId(): string | null {
   try {
     for (const entry of fs.readdirSync(brainRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const logsDir = path.join(brainRoot, entry.name, '.system_generated', 'logs');
-      const compactPath = path.join(logsDir, 'transcript.jsonl');
+      const logsDir = resolveSafeLogsDir(entry.name, brainRoot);
+      if (!logsDir) continue;
       const fullPath = path.join(logsDir, 'transcript_full.jsonl');
-      const target = fs.existsSync(compactPath)
-        ? compactPath
-        : fs.existsSync(fullPath)
-          ? fullPath
-          : null;
-      if (!target) continue;
-      try {
-        const stat = fs.statSync(target);
-        if (stat.mtimeMs > latestMtime) {
-          latestMtime = stat.mtimeMs;
-          latestId = entry.name;
+      const compactPath = path.join(logsDir, 'transcript.jsonl');
+      let entryLatestMtime = 0;
+      for (const candidate of [fullPath, compactPath]) {
+        try {
+          if (fs.existsSync(candidate)) {
+            const stat = fs.statSync(candidate);
+            if (stat.mtimeMs > entryLatestMtime) {
+              entryLatestMtime = stat.mtimeMs;
+            }
+          }
+        } catch {
+          // 忽略不可读文件
         }
-      } catch {
-        // ignore unreadable dir
+      }
+      if (entryLatestMtime > latestMtime) {
+        latestMtime = entryLatestMtime;
+        latestId = entry.name;
       }
     }
   } catch {
@@ -97,6 +162,22 @@ export function findLatestConversationId(): string | null {
 export function parseTranscriptTurns(conversationId: string): TurnDetail[] {
   const filePath = findTranscriptPath(conversationId);
   if (!filePath) return [];
+
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.statSync(filePath);
+    const cached = turnsCache.get(conversationId);
+    if (
+      cached &&
+      cached.filePath === filePath &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size
+    ) {
+      return cached.turns;
+    }
+  } catch {
+    return [];
+  }
 
   let raw: string;
   try {
@@ -157,12 +238,46 @@ export function parseTranscriptTurns(conversationId: string): TurnDetail[] {
     });
   }
 
+  if (stat) {
+    if (turnsCache.size >= MAX_CACHED_TRANSCRIPTS && !turnsCache.has(conversationId)) {
+      const oldestKey = turnsCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        turnsCache.delete(oldestKey);
+      }
+    }
+    turnsCache.set(conversationId, {
+      filePath,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      turns,
+    });
+  }
+
   return turns;
 }
 
 export function getTranscriptMeta(conversationId: string): TranscriptMeta {
-  const filePath = findTranscriptPath(conversationId);
+  const filePath = findMetaTranscriptPath(conversationId);
   if (!filePath) {
+    return { transcriptFound: false, totalTurns: 0 };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+    const cached = metaCache.get(conversationId);
+    if (
+      cached &&
+      cached.filePath === filePath &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size
+    ) {
+      return {
+        transcriptFound: true,
+        totalTurns: cached.totalTurns,
+      };
+    }
+  } catch {
     return { transcriptFound: false, totalTurns: 0 };
   }
 
@@ -182,9 +297,16 @@ export function getTranscriptMeta(conversationId: string): TranscriptMeta {
         totalTurns += 1;
       }
     } catch {
-      // ignore malformed line
+      // 忽略损坏行
     }
   }
+
+  metaCache.set(conversationId, {
+    filePath,
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    totalTurns,
+  });
 
   return {
     transcriptFound: true,

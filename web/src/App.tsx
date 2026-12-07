@@ -208,6 +208,19 @@ export default function App() {
     };
   }, [confirmRebuild]);
 
+  const invalidateTurnCache = useCallback((targetConvId?: string) => {
+    if (!targetConvId) {
+      turnCacheRef.current.clear();
+      return;
+    }
+    const prefix = `${targetConvId}:`;
+    for (const key of turnCacheRef.current.keys()) {
+      if (key.startsWith(prefix)) {
+        turnCacheRef.current.delete(key);
+      }
+    }
+  }, []);
+
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current !== null) {
@@ -336,6 +349,7 @@ export default function App() {
       }
       const inWorkspace = scopeModeRef.current === 'workspace';
       if (payload?.document) {
+        invalidateTurnCache(payload.document.conversationId);
         applyIncomingDocument(payload.document, { silent: inWorkspace });
         if (aiActionPendingRef.current) {
           setAiActionPending(null);
@@ -412,12 +426,13 @@ export default function App() {
       if (aiPendingTimerRef.current !== null) window.clearTimeout(aiPendingTimerRef.current);
       if (exportNoticeTimerRef.current !== null) window.clearTimeout(exportNoticeTimerRef.current);
     };
-  }, [applyHostContext, applyIncomingDocument, showToast]);
+  }, [applyHostContext, applyIncomingDocument, invalidateTurnCache, showToast]);
 
   const loadMapById = useCallback(
     async (targetConversationId?: string): Promise<MindMapDocument | null> => {
       const mcpApp = appRef.current;
       if (!mcpApp || !capabilities.serverTools) return null;
+      invalidateTurnCache(targetConversationId);
       setLoading(true);
       try {
         const result = await mcpApp.callServerTool({
@@ -452,7 +467,7 @@ export default function App() {
         setLoading(false);
       }
     },
-    [capabilities.serverTools, applyIncomingDocument, showToast],
+    [capabilities.serverTools, applyIncomingDocument, invalidateTurnCache, showToast],
   );
 
   const dispatchAiPrompt = useCallback(
@@ -550,8 +565,13 @@ export default function App() {
   }, [doc, resolvedBy, transcriptMeta, dispatchAiPrompt]);
 
   const persistDocument = useCallback(
-    async (nextDoc: MindMapDocument, successToast?: string) => {
+    async (
+      nextDoc: MindMapDocument,
+      successToast?: string,
+      options?: { baseVersion?: number; deletedNodeIds?: string[] },
+    ) => {
       const prevSnapshot = prevDocRef.current;
+      const baseVersion = options?.baseVersion ?? prevSnapshot?.version;
       prevDocRef.current = nextDoc;
       setDoc(nextDoc);
 
@@ -577,7 +597,11 @@ export default function App() {
       try {
         const res = await appRef.current.callServerTool({
           name: 'app_save_map',
-          arguments: { document: nextDoc },
+          arguments: {
+            document: nextDoc,
+            baseVersion,
+            deletedNodeIds: options?.deletedNodeIds,
+          },
         });
         const payload = extractPayload(res);
         if (payload?.document) {
@@ -695,6 +719,10 @@ export default function App() {
       const target = doc.nodes.find((n) => n.id === nodeId);
       const fallbackParent = target?.parentId ?? null;
       const remaining = deleteSubtree(doc.nodes, nodeId);
+      const remainingIdSet = new Set(remaining.map((n) => n.id));
+      const deletedNodeIds = doc.nodes
+        .filter((n) => !remainingIdSet.has(n.id))
+        .map((n) => n.id);
       const now = new Date().toISOString();
       const nextDoc: MindMapDocument = {
         ...doc,
@@ -703,7 +731,7 @@ export default function App() {
         nodes: remaining,
       };
       setSelectedNodeId(fallbackParent);
-      await persistDocument(nextDoc, '已删除节点及子节点');
+      await persistDocument(nextDoc, '已删除节点及子节点', { deletedNodeIds });
     },
     [doc, persistDocument],
   );
@@ -1343,7 +1371,16 @@ export default function App() {
         totalTurns: typeof sc?.totalTurns === 'number' ? sc.totalTurns : 0,
         transcriptFound: Boolean(sc?.transcriptFound),
       };
-      turnCacheRef.current.set(cacheKey, parsed);
+      // 仅当全部匹配轮次均为已完成历史轮次且包含非空 AI 回复时才写入持久缓存，避免正在生成的最后一轮被永久缓存为空回复
+      const canCachePermanently =
+        parsed.transcriptFound &&
+        parsed.turns.length > 0 &&
+        parsed.turns.every(
+          (t) => Boolean(t.assistantMessage?.trim()) && t.turnIndex < parsed.totalTurns,
+        );
+      if (canCachePermanently) {
+        turnCacheRef.current.set(cacheKey, parsed);
+      }
       return parsed;
     },
     [connState, capabilities.serverTools],
@@ -1568,6 +1605,7 @@ export default function App() {
         loading={loading}
         onRefresh={() => {
           if (scopeMode === 'workspace') {
+            invalidateTurnCache();
             void loadWorkspaceMap();
           } else {
             void loadMapById(doc?.conversationId);

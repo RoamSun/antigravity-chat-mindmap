@@ -32,7 +32,8 @@
 | --- | --- | --- | --- |
 | 文档 | `REQUIREMENTS.md` | ✅ 已完成 | 完整需求与设计文档（含规范对齐说明） |
 | 文档 | `PROGRESS.md` | ✅ 已完成 | 本交接与进度追踪文档 |
-| 根配置 | `package.json` | ✅ 已完成 | 定义 `build` / `build:web` / `build:server` / `dev:web` / `deploy` 脚本 |
+| 根配置 | `package.json` | ✅ 已更新 | 定义 `build` / `typecheck` / `test` / `dev:web` / `deploy` 脚本 |
+| 回归测试 | `tests/core.test.mjs` | ✅ 新增完成 | 基于 Node 内置 `node:test` 的零依赖自动化回归测试套件 |
 | 部署脚本 | `scripts/deploy.mjs` | ✅ 已完成 | 将 `plugin/`、`server/dist/index.cjs`、`web/dist/index.html` 同步到插件目录 |
 | 插件清单 | `plugin/plugin.json` | ✅ 已完成 | 插件名 `chat-mindmap`，含 `logo` 与 `suggestedPrompts` |
 | 插件清单 | `plugin/mcp_config.json` | ✅ 已完成 | 启动 `node ${PLUGIN_ROOT}/server/dist/index.cjs --data-dir=${PLUGIN_DATA} --html-path=${PLUGIN_ROOT}/web/dist/index.html` |
@@ -141,6 +142,22 @@
 - **验收标准**：
   - 同一工作空间下的多个会话导图可一键汇总展示，也可切回单会话视图；
   - 在工作空间视图中点击不同会话的节点均可正确加载各自原文。
+
+### Step 7（质量加固）：全量代码审查与稳定性加固（状态：✅ 已完成、测试通过并部署）
+- **已完成**：
+  1. **服务端安全、防环与性能加固**（`server/src/transcript.ts`、`server/src/store.ts`、`server/src/index.ts`）：
+     - `resolveSafeLogsDir` 增加 `conversationId` 白名单与 `brainRoot` 边界校验，阻断路径穿越；
+     - `getTranscriptMeta` 优先读取轻量 `transcript.jsonl`，并为日志解析与 `listMaps()` 增加基于文件 `(mtimeMs, size)` 的内存缓存；
+     - `atomicWriteBuffer` 增强 Windows `EPERM`/`EACCES` 退避覆盖与 `.tmp` 兜底清理；
+     - `applyOperations` 支持同批次无序 `add`（父节点后置定义不误降级）与 `add` 防环保护；`normalizeDocument` 增加从 `root` 出发的 BFS 可达性扫描，自动打破多节点孤立环；
+     - `saveMap` / `app_save_map` 支持 `baseVersion` + `deletedNodeIds` 并发合并保护，防止前端旧快照覆盖后台刚新增的 AI 节点；
+     - 默认导出路径优先使用 `--export-dir` / `CHAT_MINDMAP_EXPORT_DIR` 配置，未配置时默认写入 `~/Downloads/chat-mindmap/` 并自动回退至 `${PLUGIN_DATA}/exports`。
+  2. **前端缓存失效、防环与导出修复**（`web/src/App.tsx`、`web/src/utils/tree.ts`、`web/src/utils/export.ts`）：
+     - 修复正在生成的最新轮次被 `turnCacheRef` 永久缓存为空回复的问题，并在 `ontoolresult` 及手动刷新时按会话清理缓存；
+     - `countDescendants` 增加 `visited` 集合防止循环引用栈溢出；
+     - `resolveCssVars` 改为括号平衡扫描（支持 `rgba(...)` 嵌套回退值），并修复 `transparent` / `rgba(0,0,0,0)` 导出背景色回退。
+  3. **零依赖自动化回归测试**（`tests/core.test.mjs`、`package.json`）：
+     - 使用 Node 内置 `node:test` + `esbuild` 内存编译直接验证 `store.ts`、`transcript.ts`、`tree.ts`、`export.ts` 共 6 组核心回归断言，`npm test` 与 `npm run build` 全部零报错通过。
 
 ---
 

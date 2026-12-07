@@ -47,11 +47,14 @@ export function isDescendant(
 export function countDescendants(
   childrenMap: Map<string, MindMapNode[]>,
   nodeId: string,
+  visited: Set<string> = new Set([nodeId]),
 ): number {
   const children = childrenMap.get(nodeId) ?? [];
-  let total = children.length;
+  let total = 0;
   for (const child of children) {
-    total += countDescendants(childrenMap, child.id);
+    if (visited.has(child.id)) continue;
+    visited.add(child.id);
+    total += 1 + countDescendants(childrenMap, child.id, visited);
   }
   return total;
 }

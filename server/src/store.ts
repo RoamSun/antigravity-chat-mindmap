@@ -68,14 +68,46 @@ interface StoreState {
 }
 
 function sanitizeId(id: string): string {
-  return id.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const cleaned = id.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.{2,}/g, '_');
+  return cleaned.replace(/^[._]+/, '') || 'default';
+}
+
+/**
+ * 原子写入二进制/文本内容；针对 Windows 下目标文件被句柄短暂占用的 EPERM/EACCES 提供回退覆盖与临时文件清理。
+ */
+export function atomicWriteBuffer(filePath: string, content: Buffer | string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const rand = Math.random().toString(36).slice(2, 7);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
+  try {
+    if (typeof content === 'string') {
+      fs.writeFileSync(tmpPath, content, 'utf8');
+    } else {
+      fs.writeFileSync(tmpPath, content);
+    }
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
+        fs.copyFileSync(tmpPath, filePath);
+      } else {
+        throw err;
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // 忽略临时文件清理异常
+    }
+  }
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteBuffer(filePath, JSON.stringify(data, null, 2));
 }
 
 function nowIso(): string {
@@ -111,11 +143,19 @@ export function createEmptyDocument(conversationId: string, title = '当前对�
   };
 }
 
+interface CachedMapEntry {
+  mtimeMs: number;
+  size: number;
+  doc: MindMapDocument;
+  summary: MapSummary;
+}
+
 export class MindMapStore {
   private readonly mapsDir: string;
   private readonly historyDir: string;
   private readonly timelinesDir: string;
   private readonly statePath: string;
+  private readonly mapCache = new Map<string, CachedMapEntry>();
   private snapshotCounter = 0;
 
   constructor(private readonly dataDir: string) {
@@ -320,14 +360,45 @@ export class MindMapStore {
     return created;
   }
 
-  saveMap(doc: MindMapDocument, options?: { recordHistory?: boolean }): MindMapDocument {
+  saveMap(
+    doc: MindMapDocument,
+    options?: {
+      recordHistory?: boolean;
+      baseVersion?: number;
+      deletedNodeIds?: string[];
+    },
+  ): MindMapDocument {
     const recordHistory = options?.recordHistory !== false;
-    const prevDoc = recordHistory ? this.getMap(doc.conversationId) : null;
+    const prevDoc =
+      recordHistory || options?.baseVersion !== undefined
+        ? this.getMap(doc.conversationId)
+        : null;
+
+    let mergedNodes = doc.nodes;
+    let baseVer = doc.version || 0;
+
+    // 当客户端基于旧版本编辑保存时，自动合并保留后台并发新增且未被用户显式删除的节点
+    if (
+      prevDoc &&
+      options?.baseVersion !== undefined &&
+      prevDoc.version > options.baseVersion
+    ) {
+      const incomingIds = new Set(doc.nodes.map((n) => n.id));
+      const deletedSet = new Set(options.deletedNodeIds ?? []);
+      const concurrentAdditions = prevDoc.nodes.filter(
+        (n) => !incomingIds.has(n.id) && !deletedSet.has(n.id),
+      );
+      if (concurrentAdditions.length > 0) {
+        mergedNodes = [...doc.nodes, ...concurrentAdditions];
+      }
+      baseVer = Math.max(baseVer, prevDoc.version);
+    }
 
     const normalized = this.normalizeDocument({
       ...doc,
+      nodes: mergedNodes,
       schemaVersion: doc.schemaVersion ?? CURRENT_SCHEMA_VERSION,
-      version: Math.max(1, (doc.version || 0) + 1),
+      version: Math.max(1, baseVer + 1),
       updatedAt: nowIso(),
     });
 
@@ -341,7 +412,19 @@ export class MindMapStore {
       this.writeTimeline(normalized.conversationId, timeline);
     }
 
-    atomicWriteJson(this.getMapPath(normalized.conversationId), normalized);
+    const targetPath = this.getMapPath(normalized.conversationId);
+    atomicWriteJson(targetPath, normalized);
+    try {
+      const stat = fs.statSync(targetPath);
+      this.mapCache.set(path.basename(targetPath), {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        doc: normalized,
+        summary: this.toMapSummary(normalized),
+      });
+    } catch {
+      this.mapCache.delete(path.basename(targetPath));
+    }
     this.setLastActiveConversationId(normalized.conversationId);
     return normalized;
   }
@@ -423,13 +506,34 @@ export class MindMapStore {
   private readAllMaps(): MindMapDocument[] {
     if (!fs.existsSync(this.mapsDir)) return [];
     const docs: MindMapDocument[] = [];
+    const seenFiles = new Set<string>();
     for (const file of fs.readdirSync(this.mapsDir)) {
       if (!file.endsWith('.json')) continue;
+      seenFiles.add(file);
+      const fullPath = path.join(this.mapsDir, file);
       try {
-        const doc = JSON.parse(fs.readFileSync(path.join(this.mapsDir, file), 'utf8')) as MindMapDocument;
-        docs.push(this.normalizeDocument(doc));
+        const stat = fs.statSync(fullPath);
+        const cached = this.mapCache.get(file);
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+          docs.push(cached.doc);
+          continue;
+        }
+        const rawDoc = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as MindMapDocument;
+        const normalized = this.normalizeDocument(rawDoc);
+        this.mapCache.set(file, {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          doc: normalized,
+          summary: this.toMapSummary(normalized),
+        });
+        docs.push(normalized);
       } catch {
-        // skip invalid file
+        // 跳过损坏或正在删除的文件
+      }
+    }
+    for (const cachedFile of this.mapCache.keys()) {
+      if (!seenFiles.has(cachedFile)) {
+        this.mapCache.delete(cachedFile);
       }
     }
     docs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -673,19 +777,32 @@ export class MindMapStore {
       }
     }
 
+    const pendingAddIds = new Set<string>();
+    for (const op of operations) {
+      if (op.op === 'add' && op.id.trim()) {
+        pendingAddIds.add(op.id.trim());
+      }
+    }
+
     for (const op of operations) {
       if (op.op === 'add') {
         const id = op.id.trim();
         if (!id) continue;
         const existing = nodeMap.get(id);
         if (existing?.locked) {
-          // Locked node cannot be overwritten by AI
+          // 锁定节点禁止被 AI 覆盖
           continue;
         }
         const isRoot = id === 'root';
         let parentId: string | null = isRoot ? null : op.parentId ?? existing?.parentId ?? 'root';
-        if (!isRoot && parentId && !nodeMap.has(parentId)) {
-          parentId = 'root';
+        if (!isRoot && parentId) {
+          if (parentId === id) {
+            parentId = existing?.parentId && existing.parentId !== id ? existing.parentId : 'root';
+          } else if (!nodeMap.has(parentId) && !pendingAddIds.has(parentId)) {
+            parentId = 'root';
+          } else if (existing && nodeMap.has(parentId) && this.isDescendant(nodeMap, parentId, id)) {
+            parentId = existing.parentId ?? 'root';
+          }
         }
         const isUserEdited = existing?.editedBy === 'user';
         const node: MindMapNode = {
@@ -953,12 +1070,61 @@ export class MindMapStore {
       });
     }
 
-    // Ensure root has null parent and all other nodes have a valid parentId
+    // 确保 root 无父节点，其余节点父级有效且不存在自环
     for (const node of byId.values()) {
       if (node.id === 'root') {
         node.parentId = null;
       } else if (!node.parentId || !byId.has(node.parentId) || node.parentId === node.id) {
         node.parentId = 'root';
+      }
+    }
+
+    // 从 root 做可达性扫描，自动打破多节点孤立环并保留环下子树层级
+    const markReachable = (): Set<string> => {
+      const childrenByParent = new Map<string, string[]>();
+      for (const n of byId.values()) {
+        if (!n.parentId) continue;
+        const list = childrenByParent.get(n.parentId) ?? [];
+        list.push(n.id);
+        childrenByParent.set(n.parentId, list);
+      }
+      const reachable = new Set<string>(['root']);
+      const queue = ['root'];
+      while (queue.length > 0) {
+        const currId = queue.shift()!;
+        for (const childId of childrenByParent.get(currId) ?? []) {
+          if (!reachable.has(childId)) {
+            reachable.add(childId);
+            queue.push(childId);
+          }
+        }
+      }
+      return reachable;
+    };
+
+    let reachable = markReachable();
+    if (reachable.size < byId.size) {
+      for (const node of byId.values()) {
+        if (reachable.has(node.id)) continue;
+        // 沿父链上溯定位环路入口，将该环节点挂回 root 以连通整棵分量
+        let curr: MindMapNode = node;
+        const trace = new Set<string>([curr.id]);
+        while (curr.parentId && byId.has(curr.parentId)) {
+          if (trace.has(curr.parentId)) {
+            curr.parentId = 'root';
+            break;
+          }
+          trace.add(curr.parentId);
+          curr = byId.get(curr.parentId)!;
+          if (reachable.has(curr.id)) {
+            break;
+          }
+        }
+        if (!reachable.has(curr.id) && curr.parentId !== 'root') {
+          curr.parentId = 'root';
+        }
+        reachable = markReachable();
+        if (reachable.size === byId.size) break;
       }
     }
 

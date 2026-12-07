@@ -4,7 +4,7 @@ import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { MindMapStore } from './store.js';
+import { atomicWriteBuffer, MindMapStore } from './store.js';
 import { findLatestConversationId, getTranscriptMeta, getTurnDetails } from './transcript.js';
 import type { MindMapDocument, MindMapOperation } from './types.js';
 
@@ -30,21 +30,24 @@ const htmlPath =
   parseArg('--html-path=') ||
   path.resolve(__dirname, '../../web/dist/index.html');
 
-const DEFAULT_EXPORT_DIR = path.join(os.homedir(), 'Downloads', 'chat-mindmap');
-
-const configuredExportDir =
-  parseArg('--export-dir=') ||
-  process.env.CHAT_MINDMAP_EXPORT_DIR ||
-  DEFAULT_EXPORT_DIR;
+const explicitExportDir =
+  parseArg('--export-dir=') || process.env.CHAT_MINDMAP_EXPORT_DIR;
 
 function resolveExportDir(): string {
-  const candidates = [configuredExportDir, path.join(dataDir, 'exports')];
+  const candidates: string[] = [];
+  if (explicitExportDir) {
+    candidates.push(explicitExportDir);
+  } else {
+    candidates.push(path.join(os.homedir(), 'Downloads', 'chat-mindmap'));
+  }
+  candidates.push(path.join(dataDir, 'exports'));
+
   for (const dir of candidates) {
     try {
       fs.mkdirSync(dir, { recursive: true });
       return dir;
     } catch {
-      // 若指定磁盘或目录不可写，回退至插件数据目录
+      // 若指定磁盘或目录不可写，继续回退下一个候选目录
     }
   }
   throw new Error('无法创建导出目录');
@@ -420,6 +423,8 @@ server.registerTool(
     title: 'Save MindMap Document',
     description: 'Persist user edits to the mind map immediately (app-only).',
     inputSchema: {
+      baseVersion: z.number().int().optional(),
+      deletedNodeIds: z.array(z.string()).optional(),
       document: z.object({
         schemaVersion: z.number().int().optional(),
         conversationId: z.string(),
@@ -435,7 +440,7 @@ server.registerTool(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ document }) => {
+  async ({ baseVersion, deletedNodeIds, document }) => {
     const now = new Date().toISOString();
     const docToSave: MindMapDocument = {
       schemaVersion: document.schemaVersion,
@@ -454,7 +459,10 @@ server.registerTool(
       })),
       relations: document.relations,
     };
-    const saved = store.saveMap(docToSave);
+    const saved = store.saveMap(docToSave, {
+      baseVersion,
+      deletedNodeIds,
+    });
     return {
       content: [{ type: 'text', text: summarizeDoc(saved) }],
       structuredContent: {
@@ -546,20 +554,18 @@ server.registerTool(
     const safeTitle = sanitizeExportTitle(title);
     const fileName = `${safeTitle}_${formatTimestamp()}.${format}`;
     const filePath = path.join(exportDir, fileName);
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
 
     let bytes = 0;
     if (format === 'png') {
       const cleaned = content.replace(/^data:image\/png;base64,/i, '');
       const buf = Buffer.from(cleaned, 'base64');
       bytes = buf.byteLength;
-      fs.writeFileSync(tmpPath, buf);
+      atomicWriteBuffer(filePath, buf);
     } else {
       const buf = Buffer.from(content, 'utf8');
       bytes = buf.byteLength;
-      fs.writeFileSync(tmpPath, buf);
+      atomicWriteBuffer(filePath, buf);
     }
-    fs.renameSync(tmpPath, filePath);
 
     return {
       content: [{ type: 'text', text: `已导出文件至：${filePath}` }],

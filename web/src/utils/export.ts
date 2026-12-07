@@ -59,22 +59,96 @@ export function exportMarkdown(doc: MindMapDocument): void {
 }
 
 /**
+ * 按括号平衡扫描替换单个字符串中的 var(--name, fallback) 表达式，支持 rgba(...) 等含括号的回退值。
+ */
+function replaceCssVarsOnce(input: string, rootStyle: CSSStyleDeclaration): string {
+  let result = '';
+  let i = 0;
+  while (i < input.length) {
+    const start = input.indexOf('var(', i);
+    if (start === -1) {
+      result += input.slice(i);
+      break;
+    }
+    result += input.slice(i, start);
+
+    let depth = 1;
+    let cursor = start + 4;
+    let commaIndex = -1;
+    while (cursor < input.length && depth > 0) {
+      const ch = input[cursor];
+      if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        depth -= 1;
+      } else if (ch === ',' && depth === 1 && commaIndex === -1) {
+        commaIndex = cursor;
+      }
+      if (depth > 0) {
+        cursor += 1;
+      }
+    }
+
+    if (depth !== 0) {
+      // 未闭合括号，原样保留剩余文本
+      result += input.slice(start);
+      break;
+    }
+
+    const rawName =
+      commaIndex === -1
+        ? input.slice(start + 4, cursor).trim()
+        : input.slice(start + 4, commaIndex).trim();
+    const rawFallback =
+      commaIndex === -1 ? '' : input.slice(commaIndex + 1, cursor).trim();
+
+    if (rawName.startsWith('--')) {
+      const resolved = rootStyle.getPropertyValue(rawName).trim();
+      result += resolved || rawFallback;
+    } else {
+      result += input.slice(start, cursor + 1);
+    }
+
+    i = cursor + 1;
+  }
+  return result;
+}
+
+/**
  * 递归解析属性中的 CSS 变量引用，确保导出的独立 SVG / PNG 脱离页面后保留当前主题配色。
  */
-function resolveCssVars(input: string, rootStyle: CSSStyleDeclaration): string {
+export function resolveCssVars(input: string, rootStyle: CSSStyleDeclaration): string {
   let out = input;
-  const varRegex = /var\(\s*(--[a-zA-Z0-9_-]+)\s*(?:,\s*([^)]+))?\)/g;
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 5; i += 1) {
     if (!out.includes('var(')) break;
-    const next = out.replace(varRegex, (_full, name: string, fallback?: string) => {
-      const resolved = rootStyle.getPropertyValue(name).trim();
-      if (resolved) return resolved;
-      return fallback ? fallback.trim() : '';
-    });
+    const next = replaceCssVarsOnce(out, rootStyle);
     if (next === out) break;
     out = next;
   }
   return out;
+}
+
+function isTransparentColor(color: string): boolean {
+  const norm = color.trim().toLowerCase();
+  if (!norm || norm === 'transparent') return true;
+  const rgbaMatch = /^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9.]+)\s*\)$/.exec(norm);
+  if (rgbaMatch && Number(rgbaMatch[1]) === 0) return true;
+  return false;
+}
+
+function getExportBackgroundColor(): string {
+  const rootStyle = getComputedStyle(document.documentElement);
+  const bodyBg = getComputedStyle(document.body).backgroundColor || '';
+  if (!isTransparentColor(bodyBg)) {
+    return bodyBg;
+  }
+  const tokenBg = resolveCssVars('var(--mm-bg)', rootStyle).trim();
+  if (!isTransparentColor(tokenBg)) {
+    return tokenBg;
+  }
+  return document.documentElement.getAttribute('data-theme') === 'light'
+    ? '#ffffff'
+    : '#0f172a';
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -169,14 +243,14 @@ function serializeMindMapSvg(svgEl: SVGSVGElement, bgColor: string): {
 
 export function buildSvgContent(svgEl: SVGSVGElement | null): string | null {
   if (!svgEl) return null;
-  const bgColor = getComputedStyle(document.body).backgroundColor || '#111827';
+  const bgColor = getExportBackgroundColor();
   const { svgString } = serializeMindMapSvg(svgEl, bgColor);
   return svgString;
 }
 
 export async function buildPngBase64(svgEl: SVGSVGElement | null): Promise<string | null> {
   if (!svgEl) return null;
-  const bgColor = getComputedStyle(document.body).backgroundColor || '#111827';
+  const bgColor = getExportBackgroundColor();
   const { svgString, width, height } = serializeMindMapSvg(svgEl, bgColor);
 
   const scale = 2;
@@ -211,8 +285,7 @@ export async function buildPngBase64(svgEl: SVGSVGElement | null): Promise<strin
 
 export function exportSvg(svgEl: SVGSVGElement | null, title: string): boolean {
   if (!svgEl) return false;
-  const bgColor =
-    getComputedStyle(document.body).backgroundColor || '#111827';
+  const bgColor = getExportBackgroundColor();
   const { svgString } = serializeMindMapSvg(svgEl, bgColor);
   const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
   triggerDownload(blob, `${sanitizeFilename(title)}.svg`);
@@ -221,8 +294,7 @@ export function exportSvg(svgEl: SVGSVGElement | null, title: string): boolean {
 
 export async function exportPng(svgEl: SVGSVGElement | null, title: string): Promise<boolean> {
   if (!svgEl) return false;
-  const bgColor =
-    getComputedStyle(document.body).backgroundColor || '#111827';
+  const bgColor = getExportBackgroundColor();
   const { svgString, width, height } = serializeMindMapSvg(svgEl, bgColor);
 
   const scale = 2;
