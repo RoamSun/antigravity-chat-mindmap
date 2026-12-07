@@ -159,7 +159,7 @@ body,
 .search-box {
   position: relative;
   flex: 1;
-  min-width: 120px;
+  min-width: 84px;
   display: flex;
   align-items: center;
 }
@@ -673,12 +673,16 @@ body,
   top: 10px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100% - 24px);
   background: var(--mm-bg-tertiary);
   color: var(--mm-text);
   border: 1px solid var(--mm-accent);
-  padding: 6px 12px;
-  border-radius: 999px;
+  padding: 7px 12px;
+  border-radius: 10px;
   font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+  word-break: break-word;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
   z-index: 60;
   pointer-events: none;
@@ -1316,4 +1320,149 @@ html[data-theme="light"] .empty-guide-card {
 .map-switcher-action-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+/* Step 5: Filter badges, search highlights, edit form & empty filter state */
+.filter-toggle-btn {
+  position: relative;
+}
+
+.filter-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--mm-accent);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+}
+
+.filter-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--mm-text-tertiary);
+}
+
+.filter-reset-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--mm-accent);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.filter-reset-link:hover {
+  text-decoration: underline;
+}
+
+.search-mark {
+  background: rgba(250, 204, 21, 0.3);
+  color: var(--mm-text);
+  padding: 0 1px;
+  border-radius: 2px;
+}
+
+.outline-item.dimmed {
+  opacity: 0.48;
+}
+
+.edit-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--mm-text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.edit-checkbox-row input[type="checkbox"] {
+  accent-color: var(--mm-accent);
+  cursor: pointer;
+}
+
+.empty-filter-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  color: var(--mm-text-secondary);
+  font-size: 12.5px;
+}
+
+/* Server-side export path feedback banner */
+.export-result-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--mm-border-subtle);
+  background: var(--mm-status-conclusion-bg);
+  flex-shrink: 0;
+  z-index: 19;
+}
+
+.export-result-main {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--mm-text);
+}
+
+.export-result-label {
+  flex-shrink: 0;
+  font-weight: 500;
+  color: var(--mm-status-conclusion);
+}
+
+.export-result-path {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: var(--mm-text-secondary);
+  user-select: all;
+}
+
+.export-result-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--mm-border);
+  background: var(--mm-bg);
+  color: var(--mm-text);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.export-result-btn:hover {
+  border-color: var(--mm-status-conclusion);
+  background: var(--mm-bg-secondary);
 }

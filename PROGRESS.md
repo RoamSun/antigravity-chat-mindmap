@@ -49,8 +49,8 @@
 | 前端基础 | `web/src/utils/tree.ts` | ✅ 已完成 | 树索引、祖先路径、防循环检测、搜索与过滤集合计算、子树删除 |
 | 前端基础 | `web/src/utils/export.ts` | ✅ 已完成 | Markdown / SVG / PNG（2x 高清）导出工具 |
 | 前端样式 | `web/src/styles.css` | ✅ Step 4 已更新 | 适配 350–550px 侧边栏、深浅主题、二次确认警示态与回溯补图空状态卡片 |
-| 前端入口 | `web/src/main.tsx`, `web/src/App.tsx` | ✅ Step 4 已完成 | 已集成双视图切换、历史导图切换器、「同步/重整」指令按钮、历史回溯空状态引导与引用/分叉闭环 |
-| 前端组件 | `web/src/components/*.tsx` | ✅ Step 3 已完成 | 已创建 `MindMapCanvas.tsx`、`OutlineView.tsx`、`DetailDrawer.tsx`、`MarkdownText.tsx`（`Toolbar.tsx` 留待 Step 5） |
+| 前端入口 | `web/src/main.tsx`, `web/src/App.tsx` | ✅ Step 5 已完成 | 已集成双视图切换、历史导图切换器、「同步/重整」指令按钮、历史回溯引导、搜索过滤与手动编辑持久化闭环 |
+| 前端组件 | `web/src/components/*.tsx` | ✅ Step 5 已完成 | 已创建 `Toolbar.tsx`、`MindMapCanvas.tsx`、`OutlineView.tsx`、`DetailDrawer.tsx`、`MarkdownText.tsx` |
 
 ---
 
@@ -106,15 +106,16 @@
   - 点击「重整」二次确认后整棵树结构更清晰；
   - 历史长对话空白导图可看到「一键回溯补图」引导并一键生成初始导图。
 
-### Step 5：搜索过滤、手动编辑与导出（状态：待开发）
-- **待做内容**：
-  1. `web/src/components/Toolbar.tsx`：关键词搜索框、状态筛选（全部/提问/结论/待解决）、只看星标开关、导出菜单（Markdown / SVG / PNG）、新增节点入口。
-  2. 在 `MindMapCanvas.tsx`、`OutlineView.tsx`、`DetailDrawer.tsx` 中补齐手动编辑闭环：双击/点击编辑标题、摘要、状态、星标、删除子树、拖拽节点更换父节点（所有变更即时调用 `app_save_map` 落盘）。
-  3. 接入 `web/src/utils/export.ts` 完成 `.md` / `.svg` / `.png` 导出，构建并重新部署。
+### Step 5：搜索过滤、手动编辑与导出（状态：✅ 已完成并部署）
+- **已完成**：
+  1. 新建 `web/src/components/Toolbar.tsx`：集成视图切换、同步/重整、历史导图切换器、关键词搜索框、可展开状态/星标筛选栏（含命中计数与一键清空）、新增子节点入口及导出菜单（`.md` / 复制 Markdown / `.svg` / `.png` 2x 高清）。
+  2. 增强 `web/src/components/MindMapCanvas.tsx` 与 `web/src/components/OutlineView.tsx`：接入 `computeFilterSets` 过滤高亮与关键词标亮、双击编辑入口、锁定角标显示，以及双视图拖拽节点更换父节点（防循环检测）。
+  3. 增强 `web/src/components/DetailDrawer.tsx`：补齐内联编辑面板（标题、摘要、状态、所属父节点、锁定防覆盖开关）、一键星标切换、新增子节点与非根节点删除子树二次确认，所有手动编辑均标记 `editedBy: 'user'` 并即时调用 `app_save_map` 持久化。
+  4. 完善 `web/src/utils/export.ts`：导出 SVG/PNG 时递归解析 `var(--mm-*)` CSS 变量并内联字体，确保脱离页面后仍精准还原当前主题；大纲视图导出图片时自动切换画布渲染后导出，并新增复制 Markdown 到剪贴板能力。
 - **验收标准**：
   - 搜索高亮与状态/星标过滤准确；
-  - 手动编辑后关闭并重开侧边栏，所有修改完整保留；
-  - 导出的 `.md`、`.svg`、`.png` 文件内容完整、排版清晰可正常打开。
+  - 手动编辑（含拖拽换父节点、删除子树）后关闭并重开侧边栏，所有修改完整保留；
+  - 导出的 `.md`、`.svg`、`.png` 文件内容完整、配色与排版清晰可正常打开。
 
 ### Step 6（扩展阶段）：工作空间级跨会话导图（状态：规划中）
 - **设计原则**：不阻塞 Step 1–5 主流程；数据结构已预留 `workspacePath`、`parentConversationId`、`tags`。

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { hierarchy, tree } from 'd3-hierarchy';
-import { Maximize2, ZoomIn, ZoomOut, GitFork } from 'lucide-react';
+import { GitFork, Lock, Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
 import { STATUS_META, type MindMapNode } from '../types';
-import { buildChildrenMap, countDescendants } from '../utils/tree';
+import { buildChildrenMap, buildNodeMap, countDescendants, isDescendant } from '../utils/tree';
 
 interface MindMapCanvasProps {
+  svgRef?: MutableRefObject<SVGSVGElement | null>;
   conversationId: string;
   nodes: MindMapNode[];
   selectedNodeId: string | null;
@@ -15,6 +16,12 @@ interface MindMapCanvasProps {
   updatedNodeIds: Set<string>;
   focusNodeId: string | null;
   focusTrigger: number;
+  isFiltering?: boolean;
+  matchedIds?: Set<string>;
+  visibleIds?: Set<string>;
+  onResetFilters?: () => void;
+  onEditNode?: (nodeId: string) => void;
+  onReparentNode?: (nodeId: string, newParentId: string) => void;
 }
 
 interface TreeItem {
@@ -61,10 +68,11 @@ function calcCardWidth(node: MindMapNode, isNew: boolean): number {
   const labelUnits = estimateTextUnits(node.label || '');
   const badgeExtra =
     (node.starred ? 16 : 0) +
+    (node.locked ? 15 : 0) +
     (node.forkedConversations?.length ? 26 : 0) +
     (isNew ? 34 : 0);
   const raw = 28 + Math.min(labelUnits, 22) * 6.8 + badgeExtra;
-  return Math.max(116, Math.min(196, Math.round(raw)));
+  return Math.max(116, Math.min(204, Math.round(raw)));
 }
 
 function truncateByUnits(text: string, maxUnits: number): string {
@@ -89,6 +97,7 @@ function clampScale(s: number): number {
  * 基于 D3 Hierarchy 与原生 SVG 的横向可交互思维导图画布。
  */
 export default function MindMapCanvas({
+  svgRef,
   conversationId,
   nodes,
   selectedNodeId,
@@ -99,10 +108,34 @@ export default function MindMapCanvas({
   updatedNodeIds,
   focusNodeId,
   focusTrigger,
+  isFiltering = false,
+  matchedIds,
+  visibleIds,
+  onResetFilters,
+  onEditNode,
+  onReparentNode,
 }: MindMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const internalSvgRef = useRef<SVGSVGElement | null>(null);
+  const setSvgElement = useCallback(
+    (el: SVGSVGElement | null) => {
+      internalSvgRef.current = el;
+      if (svgRef) {
+        svgRef.current = el;
+      }
+    },
+    [svgRef],
+  );
+
   const [transform, setTransform] = useState({ x: 32, y: 160, scale: 1 });
   const [isPanning, setIsPanning] = useState(false);
+  const [dragPreview, setDragPreview] = useState<{
+    nodeId: string;
+    label: string;
+    worldX: number;
+    worldY: number;
+    dropTargetId: string | null;
+  } | null>(null);
 
   const panStateRef = useRef<{
     active: boolean;
@@ -121,8 +154,30 @@ export default function MindMapCanvas({
     originY: 0,
     moved: false,
   });
+
+  const nodeDragRef = useRef<{
+    active: boolean;
+    nodeId: string | null;
+    label: string;
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    dragging: boolean;
+    dropTargetId: string | null;
+  }>({
+    active: false,
+    nodeId: null,
+    label: '',
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    dragging: false,
+    dropTargetId: null,
+  });
+
   const suppressClickRef = useRef(false);
   const lastFittedConvRef = useRef<string | null>(null);
+  const nodeMap = useMemo(() => buildNodeMap(nodes), [nodes]);
 
   const { layoutNodes, layoutLinks } = useMemo(() => {
     if (!nodes.length) {
@@ -139,10 +194,12 @@ export default function MindMapCanvas({
     const buildTreeItem = (n: MindMapNode): TreeItem => {
       visited.add(n.id);
       const rawChildren = childrenMap.get(n.id) ?? [];
-      if (collapsedIds.has(n.id)) {
+      if (!isFiltering && collapsedIds.has(n.id)) {
         return { node: n };
       }
-      const validChildren = rawChildren.filter((c) => !visited.has(c.id));
+      const validChildren = rawChildren.filter(
+        (c) => !visited.has(c.id) && (!isFiltering || !visibleIds || visibleIds.has(c.id)),
+      );
       return {
         node: n,
         children: validChildren.length ? validChildren.map(buildTreeItem) : undefined,
@@ -160,7 +217,7 @@ export default function MindMapCanvas({
       const width = calcCardWidth(mNode, isNew);
       cardWidthMap.set(mNode.id, width);
       const rawChildren = childrenMap.get(mNode.id) ?? [];
-      const isCollapsed = collapsedIds.has(mNode.id);
+      const isCollapsed = !isFiltering && collapsedIds.has(mNode.id);
       const hiddenCount = isCollapsed ? countDescendants(childrenMap, mNode.id) : 0;
 
       return {
@@ -189,7 +246,8 @@ export default function MindMapCanvas({
       const highlighted =
         selectedNodeId === targetId ||
         newNodeIds.has(targetId) ||
-        updatedNodeIds.has(targetId);
+        updatedNodeIds.has(targetId) ||
+        (isFiltering && Boolean(matchedIds?.has(targetId)));
 
       return {
         key: `${sourceId}->${targetId}`,
@@ -199,7 +257,7 @@ export default function MindMapCanvas({
     });
 
     return { layoutNodes: computedNodes, layoutLinks: computedLinks };
-  }, [nodes, collapsedIds, newNodeIds, updatedNodeIds, selectedNodeId]);
+  }, [nodes, collapsedIds, newNodeIds, updatedNodeIds, selectedNodeId, isFiltering, visibleIds, matchedIds]);
 
   const fitToView = useCallback(() => {
     const el = containerRef.current;
@@ -307,10 +365,46 @@ export default function MindMapCanvas({
     });
   }, []);
 
+  const findDropTarget = useCallback(
+    (dragId: string, worldX: number, worldY: number): string | null => {
+      const dragged = nodeMap.get(dragId);
+      if (!dragged) return null;
+      for (const item of layoutNodes) {
+        if (item.id === dragId || item.id === dragged.parentId) continue;
+        if (isDescendant(nodes, item.id, dragId)) continue;
+        const hit =
+          worldX >= item.x - 8 &&
+          worldX <= item.x + item.width + 8 &&
+          worldY >= item.y - item.height / 2 - 8 &&
+          worldY <= item.y + item.height / 2 + 8;
+        if (hit) return item.id;
+      }
+      return null;
+    },
+    [layoutNodes, nodeMap, nodes],
+  );
+
+  const handleNodePointerDown = useCallback(
+    (e: React.PointerEvent<SVGGElement>, node: MindMapNode) => {
+      if (e.button !== 0 || !onReparentNode || node.id === 'root') return;
+      e.stopPropagation();
+      nodeDragRef.current = {
+        active: true,
+        nodeId: node.id,
+        label: node.label || node.id,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        dragging: false,
+        dropTargetId: null,
+      };
+    },
+    [onReparentNode],
+  );
+
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<SVGSVGElement>) => {
       if (e.button !== 0) return;
-      // 点击节点卡片或交互按钮时不直接启动拖拽，交由节点点击或长按移动判定
       panStateRef.current = {
         active: true,
         pointerId: e.pointerId,
@@ -324,246 +418,396 @@ export default function MindMapCanvas({
     [transform.x, transform.y],
   );
 
-  const handlePointerMove = useCallback((e: React.PointerEvent<SVGSVGElement>) => {
-    const st = panStateRef.current;
-    if (!st.active || st.pointerId !== e.pointerId) return;
-    const dx = e.clientX - st.startX;
-    const dy = e.clientY - st.startY;
-    if (!st.moved && Math.hypot(dx, dy) > 4) {
-      st.moved = true;
-      setIsPanning(true);
-      if (!e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.setPointerCapture(e.pointerId);
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<SVGSVGElement>) => {
+      const nd = nodeDragRef.current;
+      if (nd.active && nd.pointerId === e.pointerId && nd.nodeId) {
+        const dx = e.clientX - nd.startX;
+        const dy = e.clientY - nd.startY;
+        if (!nd.dragging && Math.hypot(dx, dy) > 6) {
+          nd.dragging = true;
+          if (!e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }
+        }
+        if (nd.dragging && internalSvgRef.current) {
+          const rect = internalSvgRef.current.getBoundingClientRect();
+          const worldX = (e.clientX - rect.left - transform.x) / transform.scale;
+          const worldY = (e.clientY - rect.top - transform.y) / transform.scale;
+          const targetId = findDropTarget(nd.nodeId, worldX, worldY);
+          nd.dropTargetId = targetId;
+          setDragPreview({
+            nodeId: nd.nodeId,
+            label: nd.label,
+            worldX,
+            worldY,
+            dropTargetId: targetId,
+          });
+        }
+        return;
       }
-    }
-    if (st.moved) {
-      setTransform((prev) => ({
-        ...prev,
-        x: st.originX + dx,
-        y: st.originY + dy,
-      }));
-    }
-  }, []);
 
-  const handlePointerUp = useCallback((e: React.PointerEvent<SVGSVGElement>) => {
-    const st = panStateRef.current;
-    if (!st.active || st.pointerId !== e.pointerId) return;
-    if (st.moved) {
-      suppressClickRef.current = true;
-      setTimeout(() => {
-        suppressClickRef.current = false;
-      }, 60);
-    }
-    panStateRef.current.active = false;
-    panStateRef.current.pointerId = null;
-    setIsPanning(false);
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-  }, []);
+      const st = panStateRef.current;
+      if (!st.active || st.pointerId !== e.pointerId) return;
+      const dx = e.clientX - st.startX;
+      const dy = e.clientY - st.startY;
+      if (!st.moved && Math.hypot(dx, dy) > 4) {
+        st.moved = true;
+        setIsPanning(true);
+        if (!e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }
+      }
+      if (st.moved) {
+        setTransform((prev) => ({
+          ...prev,
+          x: st.originX + dx,
+          y: st.originY + dy,
+        }));
+      }
+    },
+    [findDropTarget, transform.scale, transform.x, transform.y],
+  );
+
+  const handlePointerUp = useCallback(
+    (e: React.PointerEvent<SVGSVGElement>) => {
+      const nd = nodeDragRef.current;
+      if (nd.active && nd.pointerId === e.pointerId) {
+        const { dragging, nodeId, dropTargetId } = nd;
+        nodeDragRef.current = {
+          active: false,
+          nodeId: null,
+          label: '',
+          pointerId: null,
+          startX: 0,
+          startY: 0,
+          dragging: false,
+          dropTargetId: null,
+        };
+        setDragPreview(null);
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+        if (dragging) {
+          suppressClickRef.current = true;
+          setTimeout(() => {
+            suppressClickRef.current = false;
+          }, 80);
+          if (nodeId && dropTargetId && onReparentNode) {
+            onReparentNode(nodeId, dropTargetId);
+          }
+        }
+        return;
+      }
+
+      const st = panStateRef.current;
+      if (!st.active || st.pointerId !== e.pointerId) return;
+      if (st.moved) {
+        suppressClickRef.current = true;
+        setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 60);
+      }
+      panStateRef.current.active = false;
+      panStateRef.current.pointerId = null;
+      setIsPanning(false);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    },
+    [onReparentNode],
+  );
 
   if (nodes.length === 0) {
     return <div className="empty-note">当前会话暂无思维导图节点。</div>;
   }
 
+  if (isFiltering && matchedIds && matchedIds.size === 0) {
+    return (
+      <div className="empty-filter-state">
+        <div>未找到匹配的节点</div>
+        {onResetFilters && (
+          <button type="button" className="icon-btn" onClick={onResetFilters}>
+            清空筛选条件
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div ref={containerRef} className="canvas-container" onWheel={handleWheel}>
       <svg
+        ref={setSvgElement}
         className={`canvas-svg${isPanning ? ' panning' : ''}`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
       >
-        <g transform={`translate(${transform.x}, ${transform.y}) scale(${transform.scale})`}>
-          {/* 曲线连线层 */}
-          <g>
-            {layoutLinks.map((link) => (
-              <path
-                key={link.key}
-                d={link.path}
-                fill="none"
-                stroke={link.highlighted ? 'var(--mm-accent)' : 'var(--mm-text-tertiary)'}
-                strokeWidth={link.highlighted ? 2 : 1.6}
-                strokeOpacity={link.highlighted ? 0.95 : 0.55}
-              />
-            ))}
-          </g>
+        <g
+          data-mm-viewport="true"
+          transform={`translate(${transform.x}, ${transform.y}) scale(${transform.scale})`}
+        >
+          <g data-mm-content="true">
+            {/* 曲线连线层 */}
+            <g>
+              {layoutLinks.map((link) => (
+                <path
+                  key={link.key}
+                  d={link.path}
+                  fill="none"
+                  stroke={link.highlighted ? 'var(--mm-accent)' : 'var(--mm-text-tertiary)'}
+                  strokeWidth={link.highlighted ? 2 : 1.6}
+                  strokeOpacity={link.highlighted ? 0.95 : isFiltering ? 0.25 : 0.55}
+                />
+              ))}
+            </g>
 
-          {/* 节点卡片层 */}
-          <g>
-            {layoutNodes.map((item) => {
-              const { node } = item;
-              const meta = STATUS_META[node.status];
-              const isSelected = selectedNodeId === node.id;
-              const isNew = newNodeIds.has(node.id);
-              const isUpdated = updatedNodeIds.has(node.id);
-              const forkCount = node.forkedConversations?.length ?? 0;
+            {/* 节点卡片层 */}
+            <g>
+              {layoutNodes.map((item) => {
+                const { node } = item;
+                const meta = STATUS_META[node.status];
+                const isSelected = selectedNodeId === node.id;
+                const isNew = newNodeIds.has(node.id);
+                const isUpdated = updatedNodeIds.has(node.id);
+                const isMatched = isFiltering && Boolean(matchedIds?.has(node.id));
+                const isDimmed = isFiltering && !isMatched;
+                const isDropTarget = dragPreview?.dropTargetId === node.id;
+                const isBeingDragged = dragPreview?.nodeId === node.id;
+                const forkCount = node.forkedConversations?.length ?? 0;
 
-              const reservedTextUnits =
-                (node.starred ? 2.2 : 0) +
-                (forkCount > 0 ? 3.2 : 0) +
-                (isNew ? 4.2 : 0);
-              const maxLabelUnits = Math.max(8, (item.width - 26) / 6.8 - reservedTextUnits);
-              const displayLabel = truncateByUnits(node.label || node.id, maxLabelUnits);
-              const topY = item.y - item.height / 2;
+                const reservedTextUnits =
+                  (node.starred ? 2.2 : 0) +
+                  (node.locked ? 2.0 : 0) +
+                  (forkCount > 0 ? 3.2 : 0) +
+                  (isNew ? 4.2 : 0);
+                const maxLabelUnits = Math.max(8, (item.width - 26) / 6.8 - reservedTextUnits);
+                const displayLabel = truncateByUnits(node.label || node.id, maxLabelUnits);
+                const topY = item.y - item.height / 2;
 
-              return (
-                <g
-                  key={item.id}
-                  transform={`translate(${item.x}, ${topY})`}
-                  style={{ cursor: 'pointer' }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (suppressClickRef.current) return;
-                    onSelectNode(node.id);
-                  }}
-                >
-                  <title>
-                    {node.label}
-                    {node.summary ? `\n${node.summary}` : ''}
-                  </title>
+                const rightBadgeStart = item.width - (isNew ? 38 : 10);
 
-                  {/* 脉冲外框（新增或更新提示） */}
-                  {(isNew || isUpdated) && (
-                    <rect
-                      x={-3}
-                      y={-3}
-                      width={item.width + 6}
-                      height={item.height + 6}
-                      rx={11}
-                      fill="none"
-                      stroke={isNew ? 'var(--mm-accent)' : 'var(--mm-status-conclusion)'}
-                      strokeWidth={2}
-                      className="canvas-node-pulse"
-                    />
-                  )}
-
-                  {/* 节点卡片主体 */}
-                  <rect
-                    x={0}
-                    y={0}
-                    width={item.width}
-                    height={item.height}
-                    rx={8}
-                    fill={isSelected ? 'var(--mm-bg-tertiary)' : 'var(--mm-bg-secondary)'}
-                    stroke={isSelected ? 'var(--mm-accent)' : 'var(--mm-border)'}
-                    strokeWidth={isSelected ? 2 : 1}
-                  />
-
-                  {/* 左侧状态色条 */}
-                  <rect
-                    x={0}
-                    y={4}
-                    width={4}
-                    height={item.height - 8}
-                    rx={2}
-                    fill={meta.color}
-                  />
-
-                  {/* 状态圆点 */}
-                  <circle cx={14} cy={item.height / 2} r={3.5} fill={meta.color} />
-
-                  {/* 节点标题 */}
-                  <text
-                    x={23}
-                    y={item.height / 2 + 4}
-                    fill="var(--mm-text)"
-                    fontSize={12}
-                    fontWeight={node.id === 'root' || isSelected ? 600 : 500}
+                return (
+                  <g
+                    key={item.id}
+                    transform={`translate(${item.x}, ${topY})`}
+                    style={{
+                      cursor: onReparentNode && node.id !== 'root' ? 'grab' : 'pointer',
+                      opacity: isBeingDragged ? 0.45 : isDimmed ? 0.45 : 1,
+                    }}
+                    onPointerDown={(e) => handleNodePointerDown(e, node)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (suppressClickRef.current) return;
+                      onSelectNode(node.id);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      onEditNode?.(node.id);
+                    }}
                   >
-                    {displayLabel}
-                  </text>
+                    <title>
+                      {node.label}
+                      {node.summary ? `\n${node.summary}` : ''}
+                    </title>
 
-                  {/* 右侧状态装饰：NEW / 星标 / 分叉 */}
-                  {isNew && (
-                    <g transform={`translate(${item.width - 34}, 4)`}>
+                    {/* 脉冲外框（新增或更新提示） */}
+                    {(isNew || isUpdated) && (
                       <rect
-                        width={29}
-                        height={13}
-                        rx={6.5}
-                        fill="var(--mm-accent)"
+                        x={-3}
+                        y={-3}
+                        width={item.width + 6}
+                        height={item.height + 6}
+                        rx={11}
+                        fill="none"
+                        stroke={isNew ? 'var(--mm-accent)' : 'var(--mm-status-conclusion)'}
+                        strokeWidth={2}
+                        className="canvas-node-pulse"
                       />
-                      <text
-                        x={14.5}
-                        y={9.5}
-                        textAnchor="middle"
-                        fill="#ffffff"
-                        fontSize={8.5}
-                        fontWeight={700}
-                      >
-                        NEW
-                      </text>
-                    </g>
-                  )}
+                    )}
 
-                  {node.starred && (
+                    {/* 节点拖拽落点高亮框 */}
+                    {isDropTarget && (
+                      <rect
+                        x={-4}
+                        y={-4}
+                        width={item.width + 8}
+                        height={item.height + 8}
+                        rx={12}
+                        fill="rgba(56, 189, 248, 0.14)"
+                        stroke="var(--mm-accent)"
+                        strokeWidth={2}
+                        strokeDasharray="4 3"
+                        data-mm-export-ignore="true"
+                      />
+                    )}
+
+                    {/* 节点卡片主体 */}
+                    <rect
+                      x={0}
+                      y={0}
+                      width={item.width}
+                      height={item.height}
+                      rx={8}
+                      fill={isSelected ? 'var(--mm-bg-tertiary)' : 'var(--mm-bg-secondary)'}
+                      stroke={
+                        isSelected || isMatched ? 'var(--mm-accent)' : 'var(--mm-border)'
+                      }
+                      strokeWidth={isSelected || isMatched ? 2 : 1}
+                    />
+
+                    {/* 左侧状态色条 */}
+                    <rect
+                      x={0}
+                      y={4}
+                      width={4}
+                      height={item.height - 8}
+                      rx={2}
+                      fill={meta.color}
+                    />
+
+                    {/* 状态圆点 */}
+                    <circle cx={14} cy={item.height / 2} r={3.5} fill={meta.color} />
+
+                    {/* 节点标题 */}
                     <text
-                      x={item.width - (isNew ? 44 : 12)}
-                      y={14}
-                      textAnchor="middle"
-                      fill="var(--mm-star)"
-                      fontSize={11}
+                      x={23}
+                      y={item.height / 2 + 4}
+                      fill="var(--mm-text)"
+                      fontSize={12}
+                      fontWeight={node.id === 'root' || isSelected || isMatched ? 600 : 500}
                     >
-                      ★
+                      {displayLabel}
                     </text>
-                  )}
 
-                  {forkCount > 0 && (
-                    <g
-                      transform={`translate(${item.width - (isNew ? 48 : 26)}, ${
-                        item.height - 15
-                      })`}
-                    >
-                      <GitFork size={10} color="var(--mm-accent)" />
-                      <text
-                        x={12}
-                        y={9}
-                        fill="var(--mm-accent)"
-                        fontSize={9.5}
-                        fontWeight={600}
-                      >
-                        {forkCount}
-                      </text>
-                    </g>
-                  )}
+                    {/* 右侧状态装饰：NEW / 星标 / 锁定 / 分叉 */}
+                    {isNew && (
+                      <g transform={`translate(${item.width - 34}, 4)`}>
+                        <rect
+                          width={29}
+                          height={13}
+                          rx={6.5}
+                          fill="var(--mm-accent)"
+                        />
+                        <text
+                          x={14.5}
+                          y={9.5}
+                          textAnchor="middle"
+                          fill="#ffffff"
+                          fontSize={8.5}
+                          fontWeight={700}
+                        >
+                          NEW
+                        </text>
+                      </g>
+                    )}
 
-                  {/* 右边缘折叠/展开按钮 */}
-                  {item.hasChildren && (
-                    <g
-                      transform={`translate(${item.width + 10}, ${item.height / 2})`}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleCollapse(node.id);
-                      }}
-                      style={{ cursor: 'pointer' }}
-                    >
-                      <circle
-                        r={item.isCollapsed ? 10 : 8}
-                        fill="var(--mm-bg-secondary)"
-                        stroke={item.isCollapsed ? 'var(--mm-accent)' : 'var(--mm-border)'}
-                        strokeWidth={1.2}
-                      />
+                    {node.starred && (
                       <text
-                        y={3.5}
+                        x={rightBadgeStart - 4}
+                        y={14}
                         textAnchor="middle"
-                        fill={item.isCollapsed ? 'var(--mm-accent)' : 'var(--mm-text-secondary)'}
-                        fontSize={item.isCollapsed ? 9.5 : 12}
-                        fontWeight={600}
+                        fill="var(--mm-star)"
+                        fontSize={11}
                       >
-                        {item.isCollapsed ? `+${item.hiddenCount}` : '−'}
+                        ★
                       </text>
-                    </g>
-                  )}
-                </g>
-              );
-            })}
+                    )}
+
+                    {node.locked && (
+                      <g
+                        transform={`translate(${rightBadgeStart - (node.starred ? 21 : 10)}, 5)`}
+                      >
+                        <Lock size={10} color="var(--mm-text-tertiary)" />
+                      </g>
+                    )}
+
+                    {forkCount > 0 && (
+                      <g
+                        transform={`translate(${item.width - (isNew ? 48 : 26)}, ${
+                          item.height - 15
+                        })`}
+                      >
+                        <GitFork size={10} color="var(--mm-accent)" />
+                        <text
+                          x={12}
+                          y={9}
+                          fill="var(--mm-accent)"
+                          fontSize={9.5}
+                          fontWeight={600}
+                        >
+                          {forkCount}
+                        </text>
+                      </g>
+                    )}
+
+                    {/* 右边缘折叠/展开按钮 */}
+                    {item.hasChildren && (
+                      <g
+                        transform={`translate(${item.width + 10}, ${item.height / 2})`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleCollapse(node.id);
+                        }}
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <circle
+                          r={item.isCollapsed ? 10 : 8}
+                          fill="var(--mm-bg-secondary)"
+                          stroke={item.isCollapsed ? 'var(--mm-accent)' : 'var(--mm-border)'}
+                          strokeWidth={1.2}
+                        />
+                        <text
+                          y={3.5}
+                          textAnchor="middle"
+                          fill={item.isCollapsed ? 'var(--mm-accent)' : 'var(--mm-text-secondary)'}
+                          fontSize={item.isCollapsed ? 9.5 : 12}
+                          fontWeight={600}
+                        >
+                          {item.isCollapsed ? `+${item.hiddenCount}` : '−'}
+                        </text>
+                      </g>
+                    )}
+                  </g>
+                );
+              })}
+            </g>
           </g>
+
+          {/* 节点拖拽幽灵预览（不参与导出） */}
+          {dragPreview && (
+            <g
+              data-mm-export-ignore="true"
+              pointerEvents="none"
+              transform={`translate(${dragPreview.worldX + 10}, ${dragPreview.worldY - 16})`}
+            >
+              <rect
+                width={132}
+                height={32}
+                rx={7}
+                fill="var(--mm-bg-tertiary)"
+                stroke="var(--mm-accent)"
+                strokeWidth={1.5}
+                opacity={0.92}
+              />
+              <text
+                x={10}
+                y={20}
+                fill="var(--mm-text)"
+                fontSize={11.5}
+                fontWeight={500}
+              >
+                {truncateByUnits(dragPreview.label, 14)}
+              </text>
+            </g>
+          )}
         </g>
       </svg>
 
-      <div className="canvas-hint">滚轮缩放 · 拖拽平移 · 点击节点看原文</div>
+      <div className="canvas-hint">滚轮缩放 · 拖空白平移 · 拖节点换父级 · 双击编辑</div>
 
       <div className="canvas-controls">
         <button type="button" title="缩小" onClick={() => zoomBy(0.85)}>

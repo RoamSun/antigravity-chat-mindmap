@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   ForkRecord,
+  HistoryState,
   MindMapDocument,
   MindMapNode,
   MindMapOperation,
@@ -10,6 +11,12 @@ import type {
 
 export const CURRENT_SCHEMA_VERSION = 1;
 const MAX_HISTORY_SNAPSHOTS = 5;
+const MAX_HISTORY_STEPS = 25;
+
+interface HistoryTimeline {
+  past: MindMapDocument[];
+  future: MindMapDocument[];
+}
 
 interface StoreState {
   lastActiveConversationId?: string;
@@ -62,12 +69,14 @@ export function createEmptyDocument(conversationId: string, title = '当前对�
 export class MindMapStore {
   private readonly mapsDir: string;
   private readonly historyDir: string;
+  private readonly timelinesDir: string;
   private readonly statePath: string;
   private snapshotCounter = 0;
 
   constructor(private readonly dataDir: string) {
     this.mapsDir = path.join(dataDir, 'maps');
     this.historyDir = path.join(dataDir, 'history');
+    this.timelinesDir = path.join(dataDir, 'timelines');
     this.statePath = path.join(dataDir, 'state.json');
     fs.mkdirSync(this.mapsDir, { recursive: true });
   }
@@ -78,6 +87,71 @@ export class MindMapStore {
 
   private getHistoryDir(conversationId: string): string {
     return path.join(this.historyDir, sanitizeId(conversationId));
+  }
+
+  private getTimelinePath(conversationId: string): string {
+    return path.join(this.timelinesDir, `${sanitizeId(conversationId)}.json`);
+  }
+
+  private readTimeline(conversationId: string): HistoryTimeline {
+    const filePath = this.getTimelinePath(conversationId);
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<HistoryTimeline>;
+        return {
+          past: Array.isArray(parsed.past) ? parsed.past : [],
+          future: Array.isArray(parsed.future) ? parsed.future : [],
+        };
+      }
+    } catch {
+      // ignore corrupted timeline file
+    }
+    return { past: [], future: [] };
+  }
+
+  private writeTimeline(conversationId: string, timeline: HistoryTimeline): void {
+    try {
+      atomicWriteJson(this.getTimelinePath(conversationId), timeline);
+    } catch {
+      // timeline write failure should not block primary save
+    }
+  }
+
+  private toHistoryState(timeline: HistoryTimeline): HistoryState {
+    return {
+      canUndo: timeline.past.length > 0,
+      canRedo: timeline.future.length > 0,
+      undoCount: timeline.past.length,
+      redoCount: timeline.future.length,
+    };
+  }
+
+  getHistoryState(conversationId: string): HistoryState {
+    return this.toHistoryState(this.readTimeline(conversationId));
+  }
+
+  private hasMeaningfulChange(prev: MindMapDocument, next: MindMapDocument): boolean {
+    if (prev.title !== next.title) return true;
+    if (prev.nodes.length !== next.nodes.length) return true;
+    for (let i = 0; i < prev.nodes.length; i += 1) {
+      const a = prev.nodes[i];
+      const b = next.nodes[i];
+      if (!a || !b) return true;
+      if (
+        a.id !== b.id ||
+        a.parentId !== b.parentId ||
+        a.label !== b.label ||
+        (a.summary ?? '') !== (b.summary ?? '') ||
+        a.status !== b.status ||
+        Boolean(a.starred) !== Boolean(b.starred) ||
+        Boolean(a.locked) !== Boolean(b.locked) ||
+        JSON.stringify(a.turnRefs ?? []) !== JSON.stringify(b.turnRefs ?? []) ||
+        JSON.stringify(a.forkedConversations ?? []) !== JSON.stringify(b.forkedConversations ?? [])
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private readState(): StoreState {
@@ -167,20 +241,108 @@ export class MindMapStore {
       return existing;
     }
     const created = createEmptyDocument(conversationId, title || '当前对话');
-    this.saveMap(created);
+    this.saveMap(created, { recordHistory: false });
     return created;
   }
 
-  saveMap(doc: MindMapDocument): MindMapDocument {
+  saveMap(doc: MindMapDocument, options?: { recordHistory?: boolean }): MindMapDocument {
+    const recordHistory = options?.recordHistory !== false;
+    const prevDoc = recordHistory ? this.getMap(doc.conversationId) : null;
+
     const normalized = this.normalizeDocument({
       ...doc,
       schemaVersion: doc.schemaVersion ?? CURRENT_SCHEMA_VERSION,
       version: Math.max(1, (doc.version || 0) + 1),
       updatedAt: nowIso(),
     });
+
+    if (recordHistory && prevDoc && this.hasMeaningfulChange(prevDoc, normalized)) {
+      const timeline = this.readTimeline(normalized.conversationId);
+      timeline.past.push(prevDoc);
+      if (timeline.past.length > MAX_HISTORY_STEPS) {
+        timeline.past = timeline.past.slice(-MAX_HISTORY_STEPS);
+      }
+      timeline.future = [];
+      this.writeTimeline(normalized.conversationId, timeline);
+    }
+
     atomicWriteJson(this.getMapPath(normalized.conversationId), normalized);
     this.setLastActiveConversationId(normalized.conversationId);
     return normalized;
+  }
+
+  undo(conversationId: string): {
+    document: MindMapDocument;
+    historyState: HistoryState;
+    changed: boolean;
+  } {
+    const current = this.getOrCreateMap(conversationId);
+    const timeline = this.readTimeline(conversationId);
+    if (timeline.past.length === 0) {
+      return {
+        document: current,
+        historyState: this.toHistoryState(timeline),
+        changed: false,
+      };
+    }
+
+    const previous = timeline.past.pop()!;
+    timeline.future.push(current);
+    if (timeline.future.length > MAX_HISTORY_STEPS) {
+      timeline.future = timeline.future.slice(-MAX_HISTORY_STEPS);
+    }
+    this.writeTimeline(conversationId, timeline);
+
+    const saved = this.saveMap(
+      {
+        ...previous,
+        version: Math.max(current.version, previous.version),
+      },
+      { recordHistory: false },
+    );
+
+    return {
+      document: saved,
+      historyState: this.toHistoryState(timeline),
+      changed: true,
+    };
+  }
+
+  redo(conversationId: string): {
+    document: MindMapDocument;
+    historyState: HistoryState;
+    changed: boolean;
+  } {
+    const current = this.getOrCreateMap(conversationId);
+    const timeline = this.readTimeline(conversationId);
+    if (timeline.future.length === 0) {
+      return {
+        document: current,
+        historyState: this.toHistoryState(timeline),
+        changed: false,
+      };
+    }
+
+    const nextDoc = timeline.future.pop()!;
+    timeline.past.push(current);
+    if (timeline.past.length > MAX_HISTORY_STEPS) {
+      timeline.past = timeline.past.slice(-MAX_HISTORY_STEPS);
+    }
+    this.writeTimeline(conversationId, timeline);
+
+    const saved = this.saveMap(
+      {
+        ...nextDoc,
+        version: Math.max(current.version, nextDoc.version),
+      },
+      { recordHistory: false },
+    );
+
+    return {
+      document: saved,
+      historyState: this.toHistoryState(timeline),
+      changed: true,
+    };
   }
 
   listMaps(): Array<{ conversationId: string; title: string; updatedAt: string; nodeCount: number }> {

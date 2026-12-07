@@ -88,3 +88,10 @@ export interface TranscriptMeta {
   transcriptFound: boolean;
   totalTurns: number;
 }
+
+export interface HistoryState {
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+}

@@ -1,0 +1,536 @@
+import { useEffect, useRef, useState, type RefObject } from 'react';
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  Crosshair,
+  Download,
+  FileImage,
+  FileText,
+  Filter,
+  GitBranch,
+  History,
+  Image as ImageIcon,
+  Layers,
+  ListTree,
+  Plus,
+  Redo2,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Star,
+  Undo2,
+  X,
+} from 'lucide-react';
+import type { HostCapabilitiesState } from './DetailDrawer';
+import type { HistoryState, MapSummary, MindMapDocument, StatusFilter, ViewMode } from '../types';
+
+export type AiActionType = 'sync' | 'rebuild' | 'backfill';
+
+interface ToolbarProps {
+  viewMode: ViewMode;
+  onViewModeChange: (mode: ViewMode) => void;
+  autoFollow: boolean;
+  onToggleAutoFollow: () => void;
+  loading: boolean;
+  onRefresh: () => void;
+  aiActionPending: AiActionType | null;
+  confirmRebuild: boolean;
+  rebuildBtnRef: RefObject<HTMLButtonElement | null>;
+  onSyncClick: () => void;
+  onRebuildClick: () => void;
+  onBackfillClick: () => void;
+  capabilities: HostCapabilitiesState;
+  connState: 'connecting' | 'connected' | 'standalone';
+
+  doc: MindMapDocument | null;
+  mapOptions: MapSummary[];
+  onSelectMap: (conversationId: string) => void;
+
+  searchQuery: string;
+  onSearchQueryChange: (value: string) => void;
+  statusFilter: StatusFilter;
+  onStatusFilterChange: (status: StatusFilter) => void;
+  onlyStarred: boolean;
+  onToggleOnlyStarred: () => void;
+  isFiltering: boolean;
+  matchedCount: number;
+  onResetFilters: () => void;
+
+  onAddNode: () => void;
+  historyState: HistoryState;
+  historyBusy: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  onExportMarkdown: () => void;
+  onCopyMarkdown: () => void;
+  onExportSvg: () => void;
+  onExportPng: () => void;
+}
+
+function formatMapTime(iso?: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${mm}/${dd}`;
+}
+
+const STATUS_PILLS: Array<{ value: StatusFilter; label: string }> = [
+  { value: 'all', label: '全部' },
+  { value: 'question', label: '提问' },
+  { value: 'conclusion', label: '结论' },
+  { value: 'issue', label: '待解决' },
+];
+
+/**
+ * 顶部工具栏：集成视图切换、AI 同步/重整、历史导图切换、搜索过滤、新增节点与多格式导出。
+ */
+export default function Toolbar({
+  viewMode,
+  onViewModeChange,
+  autoFollow,
+  onToggleAutoFollow,
+  loading,
+  onRefresh,
+  aiActionPending,
+  confirmRebuild,
+  rebuildBtnRef,
+  onSyncClick,
+  onRebuildClick,
+  onBackfillClick,
+  capabilities,
+  connState,
+  doc,
+  mapOptions,
+  onSelectMap,
+  searchQuery,
+  onSearchQueryChange,
+  statusFilter,
+  onStatusFilterChange,
+  onlyStarred,
+  onToggleOnlyStarred,
+  isFiltering,
+  matchedCount,
+  onResetFilters,
+  onAddNode,
+  historyState,
+  historyBusy,
+  onUndo,
+  onRedo,
+  onExportMarkdown,
+  onCopyMarkdown,
+  onExportSvg,
+  onExportPng,
+}: ToolbarProps) {
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
+
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+  const exportRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!switcherOpen && !exportOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (switcherOpen && switcherRef.current && !switcherRef.current.contains(target)) {
+        setSwitcherOpen(false);
+      }
+      if (exportOpen && exportRef.current && !exportRef.current.contains(target)) {
+        setExportOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSwitcherOpen(false);
+        setExportOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [switcherOpen, exportOpen]);
+
+  const canSendAiMessage = connState === 'standalone' || capabilities.message;
+  const aiBusy = Boolean(aiActionPending);
+  const activeFilterCount = (statusFilter !== 'all' ? 1 : 0) + (onlyStarred ? 1 : 0);
+  const showFilterRow = filterOpen || activeFilterCount > 0;
+
+  return (
+    <div className="toolbar">
+      {/* 第 1 行：视图切换 + 同步 / 重整 / 跟随 / 刷新 */}
+      <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
+        <div className="segmented" role="tablist" aria-label="视图切换">
+          <button
+            type="button"
+            className={viewMode === 'canvas' ? 'active' : ''}
+            onClick={() => onViewModeChange('canvas')}
+          >
+            <GitBranch size={13} />
+            <span>导图</span>
+          </button>
+          <button
+            type="button"
+            className={viewMode === 'outline' ? 'active' : ''}
+            onClick={() => onViewModeChange('outline')}
+          >
+            <ListTree size={13} />
+            <span>大纲</span>
+          </button>
+        </div>
+
+        <div className="toolbar-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onSyncClick}
+            disabled={aiBusy || !canSendAiMessage}
+            title={
+              canSendAiMessage
+                ? '一键同步：让 AI 增量补齐当前对话遗漏节点'
+                : '当前宿主不支持向对话发送消息'
+            }
+          >
+            <Sparkles size={12} className={aiActionPending === 'sync' ? 'spin' : undefined} />
+            <span>{aiActionPending === 'sync' ? '同步中' : '同步'}</span>
+          </button>
+
+          <button
+            ref={rebuildBtnRef}
+            type="button"
+            className={`icon-btn${confirmRebuild ? ' confirm-warning' : ''}`}
+            onClick={onRebuildClick}
+            disabled={aiBusy || !canSendAiMessage}
+            title={
+              !canSendAiMessage
+                ? '当前宿主不支持向对话发送消息'
+                : confirmRebuild
+                  ? '再次点击确认执行全量重整（服务端会自动保留历史快照）'
+                  : '全量重整：让 AI 重新归纳整棵思维导图结构'
+            }
+          >
+            <Layers size={12} className={aiActionPending === 'rebuild' ? 'spin' : undefined} />
+            <span>
+              {aiActionPending === 'rebuild'
+                ? '重整中'
+                : confirmRebuild
+                  ? '确认重整?'
+                  : '重整'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className={`icon-btn icon-only${autoFollow ? ' active' : ''}`}
+            onClick={onToggleAutoFollow}
+            aria-label={autoFollow ? '关闭增量更新自动居中' : '开启增量更新自动居中'}
+            title={
+              autoFollow
+                ? '增量更新自动居中已开启（点击关闭）'
+                : '增量更新自动居中已关闭（点击开启）'
+            }
+          >
+            <Crosshair size={13} />
+          </button>
+
+          {capabilities.serverTools && (
+            <button
+              type="button"
+              className="icon-btn icon-only"
+              onClick={onRefresh}
+              disabled={loading}
+              aria-label="从服务端刷新导图"
+              title="从服务端重新拉取最新导图"
+            >
+              <RefreshCw size={13} className={loading ? 'spin' : undefined} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 第 2 行：历史导图切换器 */}
+      <div className="map-switcher-wrap" ref={switcherRef}>
+        <button
+          type="button"
+          className={`map-switcher-trigger${switcherOpen ? ' open' : ''}`}
+          aria-haspopup="listbox"
+          aria-expanded={switcherOpen}
+          aria-label="切换历史对话导图"
+          disabled={!doc || (connState !== 'standalone' && !capabilities.serverTools)}
+          onClick={() => setSwitcherOpen((v) => !v)}
+        >
+          <span className="map-switcher-title">
+            {doc ? doc.title : '等待加载导图...'}
+          </span>
+          {doc && (
+            <span className="map-switcher-meta">
+              {doc.nodes.length} 节点 · v{doc.version}
+            </span>
+          )}
+          <ChevronDown
+            size={14}
+            className={`map-switcher-chevron${switcherOpen ? ' open' : ''}`}
+          />
+        </button>
+
+        {switcherOpen && (
+          <div className="map-switcher-menu" role="listbox" aria-label="历史导图列表">
+            <div className="map-switcher-header">
+              历史导图（{mapOptions.length}）
+            </div>
+            <div className="map-switcher-list">
+              {mapOptions.map((item) => {
+                const isActive = item.conversationId === doc?.conversationId;
+                const timeStr = formatMapTime(item.updatedAt);
+                return (
+                  <button
+                    key={item.conversationId}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    className={`map-switcher-item${isActive ? ' active' : ''}`}
+                    onClick={() => {
+                      setSwitcherOpen(false);
+                      if (!isActive) {
+                        onSelectMap(item.conversationId);
+                      }
+                    }}
+                  >
+                    <div className="map-switcher-item-main">
+                      <span className="map-switcher-item-title">{item.title}</span>
+                      <span className="map-switcher-item-sub">
+                        {item.nodeCount} 节点{timeStr ? ` · ${timeStr}` : ''}
+                      </span>
+                    </div>
+                    {isActive && (
+                      <Check
+                        size={14}
+                        style={{ color: 'var(--mm-accent)', flexShrink: 0 }}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            {mapOptions.length <= 1 && (
+              <div className="map-switcher-foot">
+                在其他对话打开导图后可在此快速切换
+              </div>
+            )}
+            <div className="map-switcher-actions">
+              <button
+                type="button"
+                className="map-switcher-action-btn"
+                disabled={aiBusy || !canSendAiMessage}
+                onClick={() => {
+                  setSwitcherOpen(false);
+                  onBackfillClick();
+                }}
+              >
+                <History size={13} className={aiActionPending === 'backfill' ? 'spin' : undefined} />
+                <span>
+                  {aiActionPending === 'backfill' ? '正在回溯补图...' : '为左侧当前对话回溯补图'}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 第 3 行：搜索框 + 筛选 + 新增节点 + 导出 */}
+      <div className="toolbar-row">
+        <div className="search-box">
+          <Search size={12} className="search-icon" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => onSearchQueryChange(e.target.value)}
+            placeholder="搜索节点标题或摘要..."
+            aria-label="搜索节点"
+            disabled={!doc}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="search-clear"
+              onClick={() => onSearchQueryChange('')}
+              aria-label="清空搜索"
+              title="清空搜索"
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          className="icon-btn icon-only"
+          onClick={onUndo}
+          disabled={!doc || historyBusy || !historyState.canUndo}
+          aria-label="返回前一步"
+          title={
+            historyState.canUndo
+              ? `返回前一步 / 撤销 (Ctrl+Z)，可撤销 ${historyState.undoCount} 步`
+              : '暂无可撤销的改动'
+          }
+        >
+          <Undo2 size={13} />
+        </button>
+
+        <button
+          type="button"
+          className="icon-btn icon-only"
+          onClick={onRedo}
+          disabled={!doc || historyBusy || !historyState.canRedo}
+          aria-label="返回后一步"
+          title={
+            historyState.canRedo
+              ? `返回后一步 / 重做 (Ctrl+Y / Ctrl+Shift+Z)，可重做 ${historyState.redoCount} 步`
+              : '暂无可重做的改动'
+          }
+        >
+          <Redo2 size={13} />
+        </button>
+
+        <button
+          type="button"
+          className={`icon-btn icon-only filter-toggle-btn${showFilterRow ? ' active' : ''}`}
+          onClick={() => setFilterOpen((v) => !v)}
+          disabled={!doc}
+          aria-label="展开或收起状态筛选"
+          title="按状态或星标筛选节点"
+        >
+          <Filter size={13} />
+          {activeFilterCount > 0 && <span className="filter-badge">{activeFilterCount}</span>}
+        </button>
+
+        <button
+          type="button"
+          className="icon-btn icon-only"
+          onClick={onAddNode}
+          disabled={!doc}
+          aria-label="新增子节点"
+          title="在当前选中节点（默认根节点）下新增节点"
+        >
+          <Plus size={14} />
+        </button>
+
+        <div className="dropdown-wrap" ref={exportRef}>
+          <button
+            type="button"
+            className={`icon-btn icon-only${exportOpen ? ' active' : ''}`}
+            onClick={() => setExportOpen((v) => !v)}
+            disabled={!doc}
+            aria-haspopup="menu"
+            aria-expanded={exportOpen}
+            aria-label="导出思维导图"
+            title="导出为 Markdown / SVG / PNG"
+          >
+            <Download size={13} />
+          </button>
+
+          {exportOpen && (
+            <div className="dropdown-menu" role="menu" aria-label="导出格式菜单">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setExportOpen(false);
+                  onExportMarkdown();
+                }}
+              >
+                <FileText size={13} />
+                <span>导出 Markdown (.md)</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setExportOpen(false);
+                  onCopyMarkdown();
+                }}
+              >
+                <Copy size={13} />
+                <span>复制 Markdown 大纲</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setExportOpen(false);
+                  onExportSvg();
+                }}
+              >
+                <FileImage size={13} />
+                <span>导出 SVG 矢量图</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setExportOpen(false);
+                  onExportPng();
+                }}
+              >
+                <ImageIcon size={13} />
+                <span>导出 PNG 高清图</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 可展开第 4 行：状态/星标筛选药丸与命中统计 */}
+      {showFilterRow && (
+        <div className="filter-pills">
+          {STATUS_PILLS.map((pill) => (
+            <button
+              key={pill.value}
+              type="button"
+              className={`pill${statusFilter === pill.value ? ' active' : ''}`}
+              onClick={() => onStatusFilterChange(pill.value)}
+            >
+              {pill.label}
+            </button>
+          ))}
+
+          <button
+            type="button"
+            className={`pill${onlyStarred ? ' active' : ''}`}
+            onClick={onToggleOnlyStarred}
+            title="只显示星标节点"
+          >
+            <Star
+              size={11}
+              fill={onlyStarred ? 'var(--mm-star)' : 'none'}
+              color={onlyStarred ? 'var(--mm-star)' : 'currentColor'}
+            />
+            <span>星标</span>
+          </button>
+
+          {isFiltering && (
+            <div className="filter-meta">
+              <span>命中 {matchedCount}</span>
+              <button type="button" className="filter-reset-link" onClick={onResetFilters}>
+                清空
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -30,6 +30,41 @@ const htmlPath =
   parseArg('--html-path=') ||
   path.resolve(__dirname, '../../web/dist/index.html');
 
+const DEFAULT_EXPORT_DIR = path.join(os.homedir(), 'Downloads', 'chat-mindmap');
+
+const configuredExportDir =
+  parseArg('--export-dir=') ||
+  process.env.CHAT_MINDMAP_EXPORT_DIR ||
+  DEFAULT_EXPORT_DIR;
+
+function resolveExportDir(): string {
+  const candidates = [configuredExportDir, path.join(dataDir, 'exports')];
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    } catch {
+      // 若指定磁盘或目录不可写，回退至插件数据目录
+    }
+  }
+  throw new Error('无法创建导出目录');
+}
+
+function sanitizeExportTitle(title?: string): string {
+  const cleaned = (title || '')
+    .replace(/[\\/:*?"<>|\r\n]/g, '_')
+    .trim()
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 50);
+  return cleaned || 'mindmap';
+}
+
+function formatTimestamp(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
 const store = new MindMapStore(dataDir);
 
 type MapResolveSource = 'explicit' | 'fallback' | 'manual';
@@ -232,6 +267,7 @@ server.registerTool(
         maps: store.listMaps(),
         transcriptMeta: getTranscriptMeta(convId),
         resolvedBy,
+        historyState: store.getHistoryState(convId),
       },
     };
   },
@@ -264,6 +300,7 @@ server.registerTool(
         maps: store.listMaps(),
         transcriptMeta: getTranscriptMeta(convId),
         resolvedBy,
+        historyState: store.getHistoryState(convId),
       },
     };
   },
@@ -305,6 +342,7 @@ server.registerTool(
         maps: store.listMaps(),
         transcriptMeta: getTranscriptMeta(convId),
         resolvedBy,
+        historyState: store.getHistoryState(convId),
       },
     };
   },
@@ -331,6 +369,7 @@ server.registerTool(
         maps: store.listMaps(),
         transcriptMeta: getTranscriptMeta(convId),
         resolvedBy,
+        historyState: store.getHistoryState(convId),
       },
     };
   },
@@ -383,6 +422,7 @@ server.registerTool(
       structuredContent: {
         document: saved,
         maps: store.listMaps(),
+        historyState: store.getHistoryState(saved.conversationId),
       },
     };
   },
@@ -444,6 +484,88 @@ server.registerTool(
       structuredContent: {
         document: saved,
         maps: store.listMaps(),
+        historyState: store.getHistoryState(saved.conversationId),
+      },
+    };
+  },
+);
+
+// 8. app_export_file (app-only)
+server.registerTool(
+  'app_export_file',
+  {
+    title: 'Export MindMap File',
+    description: 'Write exported Markdown, SVG, or PNG file directly to disk (app-only).',
+    inputSchema: {
+      title: z.string().optional(),
+      format: z.enum(['md', 'svg', 'png']),
+      content: z.string().min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ title, format, content }) => {
+    const exportDir = resolveExportDir();
+    const safeTitle = sanitizeExportTitle(title);
+    const fileName = `${safeTitle}_${formatTimestamp()}.${format}`;
+    const filePath = path.join(exportDir, fileName);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+
+    let bytes = 0;
+    if (format === 'png') {
+      const cleaned = content.replace(/^data:image\/png;base64,/i, '');
+      const buf = Buffer.from(cleaned, 'base64');
+      bytes = buf.byteLength;
+      fs.writeFileSync(tmpPath, buf);
+    } else {
+      const buf = Buffer.from(content, 'utf8');
+      bytes = buf.byteLength;
+      fs.writeFileSync(tmpPath, buf);
+    }
+    fs.renameSync(tmpPath, filePath);
+
+    return {
+      content: [{ type: 'text', text: `已导出文件至：${filePath}` }],
+      structuredContent: {
+        filePath,
+        fileName,
+        format,
+        bytes,
+      },
+    };
+  },
+);
+
+// 9. app_history_navigate (app-only)
+server.registerTool(
+  'app_history_navigate',
+  {
+    title: 'Undo or Redo MindMap Change',
+    description: 'Navigate backward (undo) or forward (redo) in the mind map edit history (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      action: z.enum(['undo', 'redo']),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId, action }, extra) => {
+    const { convId } = resolveConversation(conversationId, extra, 'manual');
+    const result = action === 'undo' ? store.undo(convId) : store.redo(convId);
+    const actionLabel = action === 'undo' ? '返回前一步' : '返回后一步';
+    return {
+      content: [
+        {
+          type: 'text',
+          text: result.changed
+            ? `${actionLabel}成功，${summarizeDoc(result.document)}`
+            : `暂无可${actionLabel}的历史记录。`,
+        },
+      ],
+      structuredContent: {
+        document: result.document,
+        maps: store.listMaps(),
+        transcriptMeta: getTranscriptMeta(convId),
+        historyState: result.historyState,
+        changed: result.changed,
       },
     };
   },

@@ -1,7 +1,7 @@
-import { useMemo } from 'react';
-import { ChevronDown, ChevronRight, GitFork, Star } from 'lucide-react';
+import { useMemo, useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronRight, GitFork, Lock, Star } from 'lucide-react';
 import { STATUS_META, type MindMapNode } from '../types';
-import { buildChildrenMap, countDescendants } from '../utils/tree';
+import { buildChildrenMap, buildNodeMap, countDescendants, isDescendant } from '../utils/tree';
 
 interface OutlineViewProps {
   nodes: MindMapNode[];
@@ -11,6 +11,39 @@ interface OutlineViewProps {
   onToggleCollapse: (nodeId: string) => void;
   newNodeIds: Set<string>;
   updatedNodeIds: Set<string>;
+  searchQuery?: string;
+  isFiltering?: boolean;
+  matchedIds?: Set<string>;
+  visibleIds?: Set<string>;
+  onResetFilters?: () => void;
+  onEditNode?: (nodeId: string) => void;
+  onReparentNode?: (nodeId: string, newParentId: string) => void;
+}
+
+function renderHighlighted(text: string, query: string): ReactNode {
+  const q = query.trim();
+  if (!q) return text;
+  const lowerText = text.toLowerCase();
+  const lowerQ = q.toLowerCase();
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  let idx = lowerText.indexOf(lowerQ, cursor);
+  while (idx !== -1) {
+    if (idx > cursor) {
+      parts.push(text.slice(cursor, idx));
+    }
+    parts.push(
+      <mark key={`${idx}-${cursor}`} className="search-mark">
+        {text.slice(idx, idx + q.length)}
+      </mark>,
+    );
+    cursor = idx + q.length;
+    idx = lowerText.indexOf(lowerQ, cursor);
+  }
+  if (cursor < text.length) {
+    parts.push(text.slice(cursor));
+  }
+  return parts.length > 0 ? parts : text;
 }
 
 interface FlatRow {
@@ -32,7 +65,19 @@ export default function OutlineView({
   onToggleCollapse,
   newNodeIds,
   updatedNodeIds,
+  searchQuery = '',
+  isFiltering = false,
+  matchedIds,
+  visibleIds,
+  onResetFilters,
+  onEditNode,
+  onReparentNode,
 }: OutlineViewProps) {
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
+
+  const nodeMap = useMemo(() => buildNodeMap(nodes), [nodes]);
+
   const rows = useMemo(() => {
     if (!nodes.length) return [] as FlatRow[];
 
@@ -47,10 +92,13 @@ export default function OutlineView({
 
     const walk = (node: MindMapNode, depth: number) => {
       if (visited.has(node.id)) return;
+      if (isFiltering && visibleIds && !visibleIds.has(node.id)) return;
       visited.add(node.id);
 
-      const children = childrenMap.get(node.id) ?? [];
-      const isCollapsed = collapsedIds.has(node.id);
+      const children = (childrenMap.get(node.id) ?? []).filter(
+        (c) => !isFiltering || !visibleIds || visibleIds.has(c.id),
+      );
+      const isCollapsed = !isFiltering && collapsedIds.has(node.id);
       const hiddenCount = isCollapsed ? countDescendants(childrenMap, node.id) : 0;
 
       list.push({
@@ -70,10 +118,30 @@ export default function OutlineView({
 
     walk(rootNode, 0);
     return list;
-  }, [nodes, collapsedIds]);
+  }, [nodes, collapsedIds, isFiltering, visibleIds]);
+
+  const canDropOnto = (sourceId: string, targetId: string): boolean => {
+    if (!sourceId || sourceId === 'root' || sourceId === targetId) return false;
+    const source = nodeMap.get(sourceId);
+    if (!source || source.parentId === targetId) return false;
+    return !isDescendant(nodes, targetId, sourceId);
+  };
 
   if (rows.length === 0) {
     return <div className="empty-note">当前会话暂无思维导图节点。</div>;
+  }
+
+  if (isFiltering && matchedIds && matchedIds.size === 0) {
+    return (
+      <div className="empty-filter-state">
+        <div>未找到匹配的节点</div>
+        {onResetFilters && (
+          <button type="button" className="icon-btn" onClick={onResetFilters}>
+            清空筛选条件
+          </button>
+        )}
+      </div>
+    );
   }
 
   return (
@@ -83,12 +151,18 @@ export default function OutlineView({
         const isSelected = selectedNodeId === node.id;
         const isNew = newNodeIds.has(node.id);
         const isUpdated = updatedNodeIds.has(node.id);
+        const isMatched = isFiltering && Boolean(matchedIds?.has(node.id));
+        const isDimmed = isFiltering && !isMatched;
+        const isDropTarget = dropTargetId === node.id;
         const forkCount = node.forkedConversations?.length ?? 0;
         const indentPx = Math.min(depth, 6) * 14;
 
         const cls = [
           'outline-item',
           isSelected ? 'selected' : '',
+          isMatched ? 'matched' : '',
+          isDimmed ? 'dimmed' : '',
+          isDropTarget ? 'drop-target' : '',
           isNew ? 'is-new' : isUpdated ? 'is-updated' : '',
         ]
           .filter(Boolean)
@@ -99,7 +173,43 @@ export default function OutlineView({
             key={node.id}
             className={cls}
             style={{ paddingLeft: 8 + indentPx }}
+            draggable={Boolean(onReparentNode) && node.id !== 'root'}
+            onDragStart={(e) => {
+              if (node.id === 'root') return;
+              setDraggingId(node.id);
+              e.dataTransfer.effectAllowed = 'move';
+              e.dataTransfer.setData('text/plain', node.id);
+            }}
+            onDragOver={(e) => {
+              const sourceId = draggingId || e.dataTransfer.getData('text/plain');
+              if (canDropOnto(sourceId, node.id)) {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                if (dropTargetId !== node.id) {
+                  setDropTargetId(node.id);
+                }
+              }
+            }}
+            onDragLeave={() => {
+              if (dropTargetId === node.id) {
+                setDropTargetId(null);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              const sourceId = draggingId || e.dataTransfer.getData('text/plain');
+              setDraggingId(null);
+              setDropTargetId(null);
+              if (canDropOnto(sourceId, node.id) && onReparentNode) {
+                onReparentNode(sourceId, node.id);
+              }
+            }}
+            onDragEnd={() => {
+              setDraggingId(null);
+              setDropTargetId(null);
+            }}
             onClick={() => onSelectNode(node.id)}
+            onDoubleClick={() => onEditNode?.(node.id)}
           >
             {hasChildren ? (
               <button
@@ -125,7 +235,7 @@ export default function OutlineView({
 
             <div className="outline-body">
               <div className="outline-title-row">
-                <span className="outline-label">{node.label}</span>
+                <span className="outline-label">{renderHighlighted(node.label, searchQuery)}</span>
 
                 {node.starred && (
                   <Star
@@ -134,6 +244,12 @@ export default function OutlineView({
                     color="var(--mm-star)"
                     style={{ flexShrink: 0 }}
                   />
+                )}
+
+                {node.locked && (
+                  <span title="已锁定（防 AI 覆盖）" style={{ display: 'inline-flex', flexShrink: 0 }}>
+                    <Lock size={11} color="var(--mm-text-tertiary)" />
+                  </span>
                 )}
 
                 {isNew && <span className="node-new-badge">NEW</span>}
@@ -160,7 +276,9 @@ export default function OutlineView({
                 )}
               </div>
 
-              {node.summary && <div className="outline-summary">{node.summary}</div>}
+              {node.summary && (
+                <div className="outline-summary">{renderHighlighted(node.summary, searchQuery)}</div>
+              )}
             </div>
           </div>
         );

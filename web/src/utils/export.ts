@@ -58,6 +58,54 @@ export function exportMarkdown(doc: MindMapDocument): void {
   triggerDownload(blob, `${sanitizeFilename(doc.title)}.md`);
 }
 
+/**
+ * 递归解析属性中的 CSS 变量引用，确保导出的独立 SVG / PNG 脱离页面后保留当前主题配色。
+ */
+function resolveCssVars(input: string, rootStyle: CSSStyleDeclaration): string {
+  let out = input;
+  const varRegex = /var\(\s*(--[a-zA-Z0-9_-]+)\s*(?:,\s*([^)]+))?\)/g;
+  for (let i = 0; i < 4; i += 1) {
+    if (!out.includes('var(')) break;
+    const next = out.replace(varRegex, (_full, name: string, fallback?: string) => {
+      const resolved = rootStyle.getPropertyValue(name).trim();
+      if (resolved) return resolved;
+      return fallback ? fallback.trim() : '';
+    });
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 隔离 iframe 中 clipboard API 受限时回退到 execCommand
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function copyMarkdownToClipboard(doc: MindMapDocument): Promise<boolean> {
+  return copyTextToClipboard(buildMarkdownOutline(doc));
+}
+
 function serializeMindMapSvg(svgEl: SVGSVGElement, bgColor: string): {
   svgString: string;
   width: number;
@@ -77,24 +125,88 @@ function serializeMindMapSvg(svgEl: SVGSVGElement, bgColor: string): {
   clone.setAttribute('width', String(width));
   clone.setAttribute('height', String(height));
 
-  // Reset transform on viewport group so full tree is framed cleanly
+  // 清除导出时不需要的临时交互预览元素
+  for (const ignored of clone.querySelectorAll('[data-mm-export-ignore="true"]')) {
+    ignored.remove();
+  }
+
+  // 重置视口变换，保证导出完整导图树
   const viewportG = clone.querySelector('g[data-mm-viewport="true"]');
   if (viewportG) {
     viewportG.removeAttribute('transform');
   }
 
-  // Insert solid background rect
+  // 内联字体并解析所有 CSS 变量为真实色值
+  const rootStyle = getComputedStyle(document.documentElement);
+  const bodyFont = getComputedStyle(document.body).fontFamily || 'system-ui, sans-serif';
+  clone.style.fontFamily = bodyFont;
+
+  const colorAttrs = ['fill', 'stroke', 'color', 'stop-color', 'style'] as const;
+  const allElements = [clone, ...Array.from(clone.querySelectorAll('*'))];
+  for (const el of allElements) {
+    el.classList?.remove('canvas-node-pulse');
+    for (const attr of colorAttrs) {
+      const val = el.getAttribute(attr);
+      if (val && val.includes('var(')) {
+        el.setAttribute(attr, resolveCssVars(val, rootStyle));
+      }
+    }
+  }
+
+  // 在最底层插入纯色背景
   const bgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
   bgRect.setAttribute('x', String(x));
   bgRect.setAttribute('y', String(y));
   bgRect.setAttribute('width', String(width));
   bgRect.setAttribute('height', String(height));
-  bgRect.setAttribute('fill', bgColor);
+  bgRect.setAttribute('fill', resolveCssVars(bgColor, rootStyle));
   clone.insertBefore(bgRect, clone.firstChild);
 
   const serializer = new XMLSerializer();
   const svgString = `<?xml version="1.0" encoding="UTF-8"?>\n${serializer.serializeToString(clone)}`;
   return { svgString, width, height };
+}
+
+export function buildSvgContent(svgEl: SVGSVGElement | null): string | null {
+  if (!svgEl) return null;
+  const bgColor = getComputedStyle(document.body).backgroundColor || '#111827';
+  const { svgString } = serializeMindMapSvg(svgEl, bgColor);
+  return svgString;
+}
+
+export async function buildPngBase64(svgEl: SVGSVGElement | null): Promise<string | null> {
+  if (!svgEl) return null;
+  const bgColor = getComputedStyle(document.body).backgroundColor || '#111827';
+  const { svgString, width, height } = serializeMindMapSvg(svgEl, bgColor);
+
+  const scale = 2;
+  const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(svgBlob);
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = reject;
+      image.src = url;
+    });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.scale(scale, scale);
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const dataUrl = canvas.toDataURL('image/png');
+    return dataUrl.replace(/^data:image\/png;base64,/i, '');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 export function exportSvg(svgEl: SVGSVGElement | null, title: string): boolean {

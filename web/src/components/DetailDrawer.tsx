@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   GitFork,
+  Lock,
   MessageSquarePlus,
+  Pencil,
+  Plus,
   Send,
   Star,
+  Trash2,
   X,
 } from 'lucide-react';
-import { STATUS_META, type MindMapNode, type TurnDetail } from '../types';
-import { getAncestorPath } from '../utils/tree';
+import { STATUS_META, type MindMapNode, type NodeStatus, type TurnDetail } from '../types';
+import { buildChildrenMap, countDescendants, getAncestorPath, isDescendant } from '../utils/tree';
 import MarkdownText from './MarkdownText';
 
 export interface HostCapabilitiesState {
@@ -26,12 +31,22 @@ export interface TurnFetchResult {
   transcriptFound: boolean;
 }
 
+export interface NodeEditPatch {
+  label?: string;
+  summary?: string;
+  status?: NodeStatus;
+  parentId?: string | null;
+  starred?: boolean;
+  locked?: boolean;
+}
+
 interface DetailDrawerProps {
   node: MindMapNode;
   allNodes: MindMapNode[];
   conversationId: string;
   capabilities: HostCapabilitiesState;
   isStandalone: boolean;
+  autoEditToken?: number;
   onClose: () => void;
   onSelectNode: (nodeId: string) => void;
   onFetchTurnDetails: (conversationId: string, turnRefs: number[]) => Promise<TurnFetchResult>;
@@ -41,6 +56,9 @@ interface DetailDrawerProps {
     promptText: string,
     forkTitle: string,
   ) => Promise<void>;
+  onUpdateNode: (nodeId: string, patch: NodeEditPatch) => Promise<void>;
+  onAddChildNode: (parentId: string) => Promise<void>;
+  onDeleteNode: (nodeId: string) => Promise<void>;
   onOpenLink?: (url: string) => void;
 }
 
@@ -59,14 +77,19 @@ export default function DetailDrawer({
   conversationId,
   capabilities,
   isStandalone,
+  autoEditToken = 0,
   onClose,
   onSelectNode,
   onFetchTurnDetails,
   onCiteContext,
   onForkConversation,
+  onUpdateNode,
+  onAddChildNode,
+  onDeleteNode,
   onOpenLink,
 }: DetailDrawerProps) {
   const drawerRef = useRef<HTMLDivElement | null>(null);
+  const deleteConfirmTimerRef = useRef<number | null>(null);
   const resizeStateRef = useRef<{
     active: boolean;
     pointerId: number | null;
@@ -93,15 +116,72 @@ export default function DetailDrawer({
   const [forkQuestion, setForkQuestion] = useState('');
   const [forking, setForking] = useState(false);
 
+  const [editing, setEditing] = useState(false);
+  const [editLabel, setEditLabel] = useState(node.label);
+  const [editSummary, setEditSummary] = useState(node.summary ?? '');
+  const [editStatus, setEditStatus] = useState<NodeStatus>(node.status);
+  const [editParentId, setEditParentId] = useState<string>(node.parentId ?? 'root');
+  const [editLocked, setEditLocked] = useState<boolean>(Boolean(node.locked));
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
   const ancestors = useMemo(() => getAncestorPath(allNodes, node.id), [allNodes, node.id]);
+  const descendantCount = useMemo(
+    () => countDescendants(buildChildrenMap(allNodes), node.id),
+    [allNodes, node.id],
+  );
+  const parentCandidates = useMemo(() => {
+    if (node.id === 'root') return [];
+    return allNodes.filter((n) => n.id !== node.id && !isDescendant(allNodes, n.id, node.id));
+  }, [allNodes, node.id]);
+
   const meta = STATUS_META[node.status];
   const turnRefsKey = (node.turnRefs ?? []).join(',');
 
-  // 切换节点时收起分叉输入表单
+  // 切换节点时同步表单值并收起分叉输入与删除确认
   useEffect(() => {
     setShowForkBox(false);
     setForkQuestion('');
+    setConfirmDelete(false);
+    if (deleteConfirmTimerRef.current !== null) {
+      window.clearTimeout(deleteConfirmTimerRef.current);
+      deleteConfirmTimerRef.current = null;
+    }
+    setEditing(false);
+    setEditLabel(node.label);
+    setEditSummary(node.summary ?? '');
+    setEditStatus(node.status);
+    setEditParentId(node.parentId ?? 'root');
+    setEditLocked(Boolean(node.locked));
   }, [node.id]);
+
+  // 当节点字段外部更新（非切换 ID）且未处于编辑态时，同步最新值
+  useEffect(() => {
+    if (!editing) {
+      setEditLabel(node.label);
+      setEditSummary(node.summary ?? '');
+      setEditStatus(node.status);
+      setEditParentId(node.parentId ?? 'root');
+      setEditLocked(Boolean(node.locked));
+    }
+  }, [editing, node.label, node.summary, node.status, node.parentId, node.locked]);
+
+  // 支持双击画布/大纲节点或点击工具栏「+」后自动打开编辑表单
+  useEffect(() => {
+    if (autoEditToken > 0) {
+      setEditing(true);
+      setShowForkBox(false);
+    }
+  }, [autoEditToken]);
+
+  useEffect(() => {
+    return () => {
+      if (deleteConfirmTimerRef.current !== null) {
+        window.clearTimeout(deleteConfirmTimerRef.current);
+      }
+    };
+  }, []);
 
   // 延迟按需加载该节点关联的真实对话轮次原文
   useEffect(() => {
@@ -195,6 +275,55 @@ export default function DetailDrawer({
     }
   };
 
+  const handleSaveEdit = async () => {
+    const trimmedLabel = editLabel.trim();
+    if (!trimmedLabel || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      await onUpdateNode(node.id, {
+        label: trimmedLabel,
+        summary: editSummary.trim(),
+        status: editStatus,
+        parentId: node.id === 'root' ? null : editParentId,
+        locked: editLocked,
+      });
+      setEditing(false);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleToggleStar = async () => {
+    await onUpdateNode(node.id, { starred: !node.starred });
+  };
+
+  const handleDeleteClick = async () => {
+    if (node.id === 'root' || deleting) return;
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      if (deleteConfirmTimerRef.current !== null) {
+        window.clearTimeout(deleteConfirmTimerRef.current);
+      }
+      deleteConfirmTimerRef.current = window.setTimeout(() => {
+        setConfirmDelete(false);
+        deleteConfirmTimerRef.current = null;
+      }, 4000);
+      return;
+    }
+
+    if (deleteConfirmTimerRef.current !== null) {
+      window.clearTimeout(deleteConfirmTimerRef.current);
+      deleteConfirmTimerRef.current = null;
+    }
+    setDeleting(true);
+    try {
+      await onDeleteNode(node.id);
+    } finally {
+      setDeleting(false);
+      setConfirmDelete(false);
+    }
+  };
+
   const handleToggleExpand = useCallback(() => {
     setExpanded((prev) => !prev);
     setDrawerHeight(null);
@@ -264,7 +393,11 @@ export default function DetailDrawer({
           <span className="drawer-title" title={node.label}>
             {node.label}
           </span>
-          {node.starred && <Star size={13} fill="var(--mm-star)" color="var(--mm-star)" />}
+          {node.locked && (
+            <span title="已锁定（防 AI 覆盖）" style={{ display: 'inline-flex', flexShrink: 0 }}>
+              <Lock size={12} color="var(--mm-text-tertiary)" />
+            </span>
+          )}
           <span className="status-badge" style={{ background: meta.bg, color: meta.color }}>
             {meta.shortLabel}
           </span>
@@ -273,8 +406,32 @@ export default function DetailDrawer({
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           <button
             type="button"
-            className="icon-btn"
-            style={{ width: 26, padding: 0 }}
+            className={`icon-btn icon-only${node.starred ? ' active' : ''}`}
+            title={node.starred ? '取消星标' : '标记为星标'}
+            aria-label={node.starred ? '取消星标' : '标记为星标'}
+            onClick={() => void handleToggleStar()}
+          >
+            <Star
+              size={13}
+              fill={node.starred ? 'var(--mm-star)' : 'none'}
+              color={node.starred ? 'var(--mm-star)' : 'currentColor'}
+            />
+          </button>
+          <button
+            type="button"
+            className={`icon-btn icon-only${editing ? ' active' : ''}`}
+            title={editing ? '收起编辑表单' : '编辑节点'}
+            aria-label={editing ? '收起编辑表单' : '编辑节点'}
+            onClick={() => {
+              setEditing((v) => !v);
+              setShowForkBox(false);
+            }}
+          >
+            <Pencil size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn icon-only"
             title={expanded ? '收起抽屉高度' : '展开更大阅读区'}
             onClick={handleToggleExpand}
           >
@@ -282,8 +439,7 @@ export default function DetailDrawer({
           </button>
           <button
             type="button"
-            className="icon-btn"
-            style={{ width: 26, padding: 0 }}
+            className="icon-btn icon-only"
             title="关闭详情抽屉"
             onClick={onClose}
           >
@@ -292,39 +448,171 @@ export default function DetailDrawer({
         </div>
       </div>
 
-      {/* 快捷操作区（受宿主能力门控） */}
-      {(canCite || canFork) && (
-        <div className="drawer-actions">
-          {canCite && (
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={handleCite}
-              disabled={citing || turnsLoading}
-              title="将该节点路径与原文挂载到你下一条消息的上下文中"
-            >
-              <MessageSquarePlus size={13} />
-              <span>{citing ? '挂载中...' : '引用续聊'}</span>
-            </button>
-          )}
+      {/* 快捷操作区 */}
+      <div className="drawer-actions">
+        {canCite && (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={handleCite}
+            disabled={citing || turnsLoading}
+            title="将该节点路径与原文挂载到你下一条消息的上下文中"
+          >
+            <MessageSquarePlus size={13} />
+            <span>{citing ? '挂载中...' : '引用续聊'}</span>
+          </button>
+        )}
 
-          {canFork && (
-            <button
-              type="button"
-              className={`icon-btn${showForkBox ? ' active' : ' primary'}`}
-              onClick={() => setShowForkBox((v) => !v)}
-              disabled={forking}
-              title="携带当前节点脉络开启一条新的分支对话"
-            >
-              <GitFork size={13} />
-              <span>分叉新对话</span>
-            </button>
-          )}
-        </div>
-      )}
+        {canFork && (
+          <button
+            type="button"
+            className={`icon-btn${showForkBox ? ' active' : ' primary'}`}
+            onClick={() => {
+              setShowForkBox((v) => !v);
+              setEditing(false);
+            }}
+            disabled={forking}
+            title="携带当前节点脉络开启一条新的分支对话"
+          >
+            <GitFork size={13} />
+            <span>分叉新对话</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={() => void onAddChildNode(node.id)}
+          title="在此节点下新增一个子节点"
+        >
+          <Plus size={13} />
+          <span>子节点</span>
+        </button>
+
+        {node.id !== 'root' && (
+          <button
+            type="button"
+            className={`icon-btn${confirmDelete ? ' confirm-warning' : ' danger'}`}
+            onClick={() => void handleDeleteClick()}
+            disabled={deleting}
+            title={
+              confirmDelete
+                ? descendantCount > 0
+                  ? `再次点击确认删除该节点及 ${descendantCount} 个子节点`
+                  : '再次点击确认删除该节点'
+                : '删除当前节点（含子节点）'
+            }
+          >
+            <Trash2 size={13} />
+            <span>
+              {deleting
+                ? '删除中...'
+                : confirmDelete
+                  ? descendantCount > 0
+                    ? `确认删(${descendantCount + 1})?`
+                    : '确认删除?'
+                  : '删除'}
+            </span>
+          </button>
+        )}
+      </div>
 
       {/* 内容滚动区 */}
       <div className="drawer-content">
+        {/* 内联编辑面板 */}
+        {editing && (
+          <div className="inline-panel">
+            <div className="field-group">
+              <label htmlFor="edit-node-label">节点标题</label>
+              <input
+                id="edit-node-label"
+                type="text"
+                value={editLabel}
+                onChange={(e) => setEditLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleSaveEdit();
+                  }
+                }}
+                placeholder="输入节点标题"
+              />
+            </div>
+
+            <div className="field-group">
+              <label htmlFor="edit-node-summary">要点摘要</label>
+              <textarea
+                id="edit-node-summary"
+                rows={2}
+                value={editSummary}
+                onChange={(e) => setEditSummary(e.target.value)}
+                placeholder="输入一句话摘要（可选）"
+              />
+            </div>
+
+            <div style={{ display: 'flex', gap: 8 }}>
+              <div className="field-group" style={{ flex: 1 }}>
+                <label htmlFor="edit-node-status">节点状态</label>
+                <select
+                  id="edit-node-status"
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value as NodeStatus)}
+                >
+                  <option value="question">提问 / 探索</option>
+                  <option value="conclusion">已定结论</option>
+                  <option value="issue">待解决 / 风险</option>
+                </select>
+              </div>
+
+              {node.id !== 'root' && (
+                <div className="field-group" style={{ flex: 1 }}>
+                  <label htmlFor="edit-node-parent">所属父节点</label>
+                  <select
+                    id="edit-node-parent"
+                    value={editParentId}
+                    onChange={(e) => setEditParentId(e.target.value)}
+                  >
+                    {parentCandidates.map((cand) => (
+                      <option key={cand.id} value={cand.id}>
+                        {cand.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <label className="edit-checkbox-row">
+              <input
+                type="checkbox"
+                checked={editLocked}
+                onChange={(e) => setEditLocked(e.target.checked)}
+              />
+              <span>锁定节点（防止 AI 自动更新或全量重整时覆盖）</span>
+            </label>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setEditing(false)}
+                disabled={savingEdit}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="icon-btn primary"
+                onClick={() => void handleSaveEdit()}
+                disabled={savingEdit || !editLabel.trim()}
+              >
+                <Check size={12} />
+                <span>{savingEdit ? '保存中...' : '保存修改'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 路径面包屑 */}
         <div className="path-breadcrumb">
           {ancestors.map((item, idx) => (

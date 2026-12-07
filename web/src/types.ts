@@ -64,6 +64,13 @@ export interface TranscriptMeta {
 
 export type MapResolveSource = 'explicit' | 'fallback' | 'manual';
 
+export interface HistoryState {
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+}
+
 export type ViewMode = 'canvas' | 'outline';
 export type StatusFilter = 'all' | NodeStatus;
 

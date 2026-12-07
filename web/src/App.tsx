@@ -4,44 +4,68 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import {
-  Check,
-  ChevronDown,
-  Crosshair,
-  GitBranch,
-  History,
-  Layers,
-  ListTree,
-  RefreshCw,
-  Sparkles,
-  X,
-} from 'lucide-react';
+import { ResultSchema } from '@modelcontextprotocol/sdk/types.js';
+import { Check, Copy, FolderOpen, History, Sparkles, X } from 'lucide-react';
 import MindMapCanvas from './components/MindMapCanvas';
 import OutlineView from './components/OutlineView';
 import DetailDrawer, {
   type HostCapabilitiesState,
+  type NodeEditPatch,
   type TurnFetchResult,
 } from './components/DetailDrawer';
+import Toolbar, { type AiActionType } from './components/Toolbar';
 import type {
+  HistoryState,
   MapResolveSource,
   MapSummary,
   MindMapDocument,
   MindMapNode,
+  StatusFilter,
   TranscriptMeta,
   ViewMode,
 } from './types';
 import { MOCK_DOCUMENT, MOCK_TURNS } from './mockData';
-import { buildNodeMap, getAncestorPath } from './utils/tree';
+import {
+  buildNodeMap,
+  computeFilterSets,
+  deleteSubtree,
+  getAncestorPath,
+  isDescendant,
+} from './utils/tree';
+import {
+  buildMarkdownOutline,
+  buildPngBase64,
+  buildSvgContent,
+  copyMarkdownToClipboard,
+  copyTextToClipboard,
+  exportMarkdown,
+  exportPng,
+  exportSvg,
+} from './utils/export';
 
 type ConnectionState = 'connecting' | 'connected' | 'standalone';
-type AiActionType = 'sync' | 'rebuild' | 'backfill';
+
+interface ExportFileResult {
+  filePath: string;
+  fileName: string;
+  format: 'md' | 'svg' | 'png';
+}
 
 interface ToolPayload {
   document?: MindMapDocument;
   maps?: MapSummary[];
   transcriptMeta?: TranscriptMeta;
   resolvedBy?: MapResolveSource;
+  historyState?: HistoryState;
+  changed?: boolean;
 }
+
+const EMPTY_HISTORY_STATE: HistoryState = {
+  canUndo: false,
+  canRedo: false,
+  undoCount: 0,
+  redoCount: 0,
+};
 
 function extractPayload(result: unknown): ToolPayload | null {
   if (!result || typeof result !== 'object') return null;
@@ -65,41 +89,27 @@ function extractForkConversationId(result: unknown): string | undefined {
   return undefined;
 }
 
-function formatMapTime(iso?: string): string {
-  if (!iso) return '';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '';
-  const now = new Date();
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-  if (sameDay) {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  }
-  const mm = String(date.getMonth() + 1).padStart(2, '0');
-  const dd = String(date.getDate()).padStart(2, '0');
-  return `${mm}/${dd}`;
-}
-
 function hasNodeChanged(prev: MindMapNode, next: MindMapNode): boolean {
   return (
     prev.label !== next.label ||
     (prev.summary ?? '') !== (next.summary ?? '') ||
     prev.status !== next.status ||
     Boolean(prev.starred) !== Boolean(next.starred) ||
+    Boolean(prev.locked) !== Boolean(next.locked) ||
     prev.parentId !== next.parentId
   );
 }
 
 export default function App() {
   const appRef = useRef<McpApp | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const prevDocRef = useRef<MindMapDocument | null>(null);
   const turnCacheRef = useRef<Map<string, TurnFetchResult>>(new Map());
   const highlightTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const rebuildConfirmTimerRef = useRef<number | null>(null);
   const aiPendingTimerRef = useRef<number | null>(null);
+  const exportNoticeTimerRef = useRef<number | null>(null);
   const aiActionPendingRef = useRef<AiActionType | null>(null);
 
   const [connState, setConnState] = useState<ConnectionState>('connecting');
@@ -117,10 +127,16 @@ export default function App() {
   const [dismissedFallbackBanner, setDismissedFallbackBanner] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<ViewMode>('canvas');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [autoEditToken, setAutoEditToken] = useState<number>(0);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [autoFollow, setAutoFollow] = useState<boolean>(true);
   const autoFollowRef = useRef<boolean>(true);
   autoFollowRef.current = autoFollow;
+
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [onlyStarred, setOnlyStarred] = useState<boolean>(false);
+  const [pendingImageExport, setPendingImageExport] = useState<'svg' | 'png' | null>(null);
 
   const [newNodeIds, setNewNodeIds] = useState<Set<string>>(() => new Set());
   const [updatedNodeIds, setUpdatedNodeIds] = useState<Set<string>>(() => new Set());
@@ -132,30 +148,15 @@ export default function App() {
   aiActionPendingRef.current = aiActionPending;
   const [confirmRebuild, setConfirmRebuild] = useState<boolean>(false);
   const [dismissedGuideConvId, setDismissedGuideConvId] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<ExportFileResult | null>(null);
+  const [historyState, setHistoryState] = useState<HistoryState>(EMPTY_HISTORY_STATE);
+  const [historyBusy, setHistoryBusy] = useState<boolean>(false);
+  const standaloneHistoryRef = useRef<{ past: MindMapDocument[]; future: MindMapDocument[] }>({
+    past: [],
+    future: [],
+  });
   const [toast, setToast] = useState<string | null>(null);
-  const [switcherOpen, setSwitcherOpen] = useState<boolean>(false);
-  const switcherRef = useRef<HTMLDivElement | null>(null);
   const rebuildBtnRef = useRef<HTMLButtonElement | null>(null);
-
-  useEffect(() => {
-    if (!switcherOpen) return;
-    const handlePointerDown = (e: PointerEvent) => {
-      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
-        setSwitcherOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setSwitcherOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [switcherOpen]);
 
   useEffect(() => {
     if (!confirmRebuild) return;
@@ -208,6 +209,9 @@ export default function App() {
       setSelectedNodeId(null);
       setCollapsedIds(new Set());
       setConfirmRebuild(false);
+      setSearchQuery('');
+      setStatusFilter('all');
+      setOnlyStarred(false);
       return;
     }
 
@@ -294,6 +298,9 @@ export default function App() {
       if (payload?.transcriptMeta) {
         setTranscriptMeta(payload.transcriptMeta);
       }
+      if (payload?.historyState) {
+        setHistoryState(payload.historyState);
+      }
       if (payload?.resolvedBy) {
         setResolvedBy(payload.resolvedBy);
         if (payload.resolvedBy === 'explicit') {
@@ -372,6 +379,7 @@ export default function App() {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (rebuildConfirmTimerRef.current !== null) window.clearTimeout(rebuildConfirmTimerRef.current);
       if (aiPendingTimerRef.current !== null) window.clearTimeout(aiPendingTimerRef.current);
+      if (exportNoticeTimerRef.current !== null) window.clearTimeout(exportNoticeTimerRef.current);
     };
   }, [applyHostContext, applyIncomingDocument, showToast]);
 
@@ -388,6 +396,9 @@ export default function App() {
         const payload = extractPayload(result);
         if (payload?.transcriptMeta) {
           setTranscriptMeta(payload.transcriptMeta);
+        }
+        if (payload?.historyState) {
+          setHistoryState(payload.historyState);
         }
         if (payload?.resolvedBy) {
           setResolvedBy(payload.resolvedBy);
@@ -503,6 +514,496 @@ export default function App() {
     const prompt = `${turnsPrefix}请回溯你当前所在对话的全部历史消息（如有需要可结合本会话的 transcript 日志），按语义主题归纳为 3–4 层清晰结构，严格使用你当前对话自身的 Conversation ID（从系统上下文获取，不要沿用侧边栏当前展示的历史会话 ID）调用 rebuild_mindmap 一次性生成本对话的思维导图（标题 ≤12 字、摘要 ≤50 字、为每个节点标注准确的 1-based turnRefs）。`;
     void dispatchAiPrompt('backfill', prompt, '已发送历史回溯补图指令');
   }, [doc, resolvedBy, transcriptMeta, dispatchAiPrompt]);
+
+  const persistDocument = useCallback(
+    async (nextDoc: MindMapDocument, successToast?: string) => {
+      const prevSnapshot = prevDocRef.current;
+      prevDocRef.current = nextDoc;
+      setDoc(nextDoc);
+
+      if (connState === 'standalone' || !appRef.current || !capabilities.serverTools) {
+        if (prevSnapshot) {
+          const st = standaloneHistoryRef.current;
+          st.past.push(prevSnapshot);
+          if (st.past.length > 25) {
+            st.past = st.past.slice(-25);
+          }
+          st.future = [];
+          setHistoryState({
+            canUndo: st.past.length > 0,
+            canRedo: false,
+            undoCount: st.past.length,
+            redoCount: 0,
+          });
+        }
+        if (successToast) showToast(successToast);
+        return;
+      }
+
+      try {
+        const res = await appRef.current.callServerTool({
+          name: 'app_save_map',
+          arguments: { document: nextDoc },
+        });
+        const payload = extractPayload(res);
+        if (payload?.document) {
+          prevDocRef.current = payload.document;
+          setDoc(payload.document);
+        }
+        if (payload?.maps) {
+          setMaps(payload.maps);
+        }
+        if (payload?.historyState) {
+          setHistoryState(payload.historyState);
+        }
+        if (successToast) {
+          showToast(successToast);
+        }
+      } catch (err) {
+        if (prevSnapshot) {
+          prevDocRef.current = prevSnapshot;
+          setDoc(prevSnapshot);
+        }
+        showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [connState, capabilities.serverTools, showToast],
+  );
+
+  const handleUpdateNode = useCallback(
+    async (nodeId: string, patch: NodeEditPatch) => {
+      if (!doc) return;
+      if (patch.parentId && nodeId !== 'root') {
+        if (patch.parentId === nodeId || isDescendant(doc.nodes, patch.parentId, nodeId)) {
+          showToast('不能将节点移动到自身或子节点下');
+          return;
+        }
+      }
+      const now = new Date().toISOString();
+      const updatedNodes = doc.nodes.map((n) => {
+        if (n.id !== nodeId) return n;
+        return {
+          ...n,
+          label: patch.label !== undefined ? patch.label.trim() || n.label : n.label,
+          summary: patch.summary !== undefined ? patch.summary : n.summary,
+          status: patch.status !== undefined ? patch.status : n.status,
+          parentId:
+            n.id === 'root'
+              ? null
+              : patch.parentId !== undefined
+                ? patch.parentId
+                : n.parentId,
+          starred: patch.starred !== undefined ? patch.starred : n.starred,
+          locked: patch.locked !== undefined ? patch.locked : n.locked,
+          editedBy: 'user' as const,
+          updatedAt: now,
+        };
+      });
+      const rootNode = updatedNodes.find((n) => n.id === 'root');
+      const nextDoc: MindMapDocument = {
+        ...doc,
+        title: rootNode ? rootNode.label : doc.title,
+        version: doc.version + 1,
+        updatedAt: now,
+        nodes: updatedNodes,
+      };
+      await persistDocument(nextDoc, '已保存节点修改');
+    },
+    [doc, persistDocument, showToast],
+  );
+
+  const handleAddNode = useCallback(
+    async (explicitParentId?: string) => {
+      if (!doc) return;
+      const parentId =
+        explicitParentId ??
+        (selectedNodeId && doc.nodes.some((n) => n.id === selectedNodeId)
+          ? selectedNodeId
+          : 'root');
+      const now = new Date().toISOString();
+      const newId = `node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const newNode: MindMapNode = {
+        id: newId,
+        parentId,
+        label: '新主题节点',
+        summary: '',
+        status: 'question',
+        starred: false,
+        editedBy: 'user',
+        turnRefs: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      const nextDoc: MindMapDocument = {
+        ...doc,
+        version: doc.version + 1,
+        updatedAt: now,
+        nodes: [...doc.nodes, newNode],
+      };
+
+      // 确保新增节点的父级处于展开状态
+      setCollapsedIds((prev) => {
+        if (!prev.has(parentId)) return prev;
+        const next = new Set(prev);
+        next.delete(parentId);
+        return next;
+      });
+      setSelectedNodeId(newId);
+      setAutoEditToken((t) => t + 1);
+      await persistDocument(nextDoc, '已新增子节点');
+    },
+    [doc, selectedNodeId, persistDocument],
+  );
+
+  const handleDeleteNode = useCallback(
+    async (nodeId: string) => {
+      if (!doc || nodeId === 'root') return;
+      const target = doc.nodes.find((n) => n.id === nodeId);
+      const fallbackParent = target?.parentId ?? null;
+      const remaining = deleteSubtree(doc.nodes, nodeId);
+      const now = new Date().toISOString();
+      const nextDoc: MindMapDocument = {
+        ...doc,
+        version: doc.version + 1,
+        updatedAt: now,
+        nodes: remaining,
+      };
+      setSelectedNodeId(fallbackParent);
+      await persistDocument(nextDoc, '已删除节点及子节点');
+    },
+    [doc, persistDocument],
+  );
+
+  const handleReparentNode = useCallback(
+    async (nodeId: string, newParentId: string) => {
+      if (!doc || nodeId === 'root') return;
+      const node = doc.nodes.find((n) => n.id === nodeId);
+      if (!node || node.parentId === newParentId) return;
+      if (nodeId === newParentId || isDescendant(doc.nodes, newParentId, nodeId)) {
+        showToast('不能移动到自身或子孙节点下');
+        return;
+      }
+      const now = new Date().toISOString();
+      const updatedNodes = doc.nodes.map((n) =>
+        n.id === nodeId
+          ? {
+              ...n,
+              parentId: newParentId,
+              editedBy: 'user' as const,
+              updatedAt: now,
+            }
+          : n,
+      );
+      const nextDoc: MindMapDocument = {
+        ...doc,
+        version: doc.version + 1,
+        updatedAt: now,
+        nodes: updatedNodes,
+      };
+      setCollapsedIds((prev) => {
+        if (!prev.has(newParentId)) return prev;
+        const next = new Set(prev);
+        next.delete(newParentId);
+        return next;
+      });
+      await persistDocument(nextDoc, '已调整节点归属层级');
+    },
+    [doc, persistDocument, showToast],
+  );
+
+  const handleEditNode = useCallback((nodeId: string) => {
+    setSelectedNodeId(nodeId);
+    setAutoEditToken((t) => t + 1);
+  }, []);
+
+  const handleHistoryNavigate = useCallback(
+    async (action: 'undo' | 'redo') => {
+      if (!doc || historyBusy) return;
+
+      if (connState === 'standalone' || !appRef.current || !capabilities.serverTools) {
+        const st = standaloneHistoryRef.current;
+        const target = action === 'undo' ? st.past.pop() : st.future.pop();
+        if (!target) {
+          showToast(action === 'undo' ? '暂无可撤销的改动' : '暂无可重做的改动');
+          return;
+        }
+        if (action === 'undo') {
+          st.future.push(doc);
+        } else {
+          st.past.push(doc);
+        }
+        const restored = { ...target, version: Math.max(doc.version, target.version) + 1 };
+        prevDocRef.current = restored;
+        setDoc(restored);
+        if (selectedNodeId && !restored.nodes.some((n) => n.id === selectedNodeId)) {
+          setSelectedNodeId(null);
+        }
+        setHistoryState({
+          canUndo: st.past.length > 0,
+          canRedo: st.future.length > 0,
+          undoCount: st.past.length,
+          redoCount: st.future.length,
+        });
+        showToast(action === 'undo' ? '已返回前一步' : '已返回后一步');
+        return;
+      }
+
+      setHistoryBusy(true);
+      try {
+        const res = await appRef.current.callServerTool({
+          name: 'app_history_navigate',
+          arguments: {
+            conversationId: doc.conversationId,
+            action,
+          },
+        });
+        const payload = extractPayload(res);
+        if (payload?.document) {
+          prevDocRef.current = payload.document;
+          setDoc(payload.document);
+          if (
+            selectedNodeId &&
+            !payload.document.nodes.some((n) => n.id === selectedNodeId)
+          ) {
+            setSelectedNodeId(null);
+          }
+        }
+        if (payload?.maps) {
+          setMaps(payload.maps);
+        }
+        if (payload?.historyState) {
+          setHistoryState(payload.historyState);
+        }
+        if (payload?.changed === false) {
+          showToast(action === 'undo' ? '暂无可撤销的改动' : '暂无可重做的改动');
+        } else {
+          showToast(action === 'undo' ? '已返回前一步' : '已返回后一步');
+        }
+      } catch (err) {
+        showToast(
+          `${action === 'undo' ? '撤销' : '重做'}失败：${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      } finally {
+        setHistoryBusy(false);
+      }
+    },
+    [doc, historyBusy, connState, capabilities.serverTools, selectedNodeId, showToast],
+  );
+
+  // 全局撤销/重做快捷键（在输入框内输入时不拦截）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        if (historyState.canUndo) {
+          e.preventDefault();
+          void handleHistoryNavigate('undo');
+        }
+      } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+        if (historyState.canRedo) {
+          e.preventDefault();
+          void handleHistoryNavigate('redo');
+        }
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [historyState.canUndo, historyState.canRedo, handleHistoryNavigate]);
+
+  const handleResetFilters = useCallback(() => {
+    setSearchQuery('');
+    setStatusFilter('all');
+    setOnlyStarred(false);
+  }, []);
+
+  const showExportNotice = useCallback((info: ExportFileResult) => {
+    setExportResult(info);
+    if (exportNoticeTimerRef.current !== null) {
+      window.clearTimeout(exportNoticeTimerRef.current);
+    }
+    exportNoticeTimerRef.current = window.setTimeout(() => {
+      setExportResult(null);
+      exportNoticeTimerRef.current = null;
+    }, 12000);
+  }, []);
+
+  const exportFileViaServer = useCallback(
+    async (format: 'md' | 'svg' | 'png', content: string): Promise<boolean> => {
+      if (!doc || !appRef.current) return false;
+      try {
+        const res = await appRef.current.callServerTool({
+          name: 'app_export_file',
+          arguments: {
+            title: doc.title,
+            format,
+            content,
+          },
+        });
+        const sc = (res as { structuredContent?: unknown })?.structuredContent as
+          | Partial<ExportFileResult>
+          | undefined;
+        if (!sc?.filePath) {
+          showToast('导出失败：服务端未返回保存路径');
+          return false;
+        }
+        showExportNotice({
+          filePath: sc.filePath,
+          fileName: sc.fileName ?? '',
+          format,
+        });
+        showToast(`已导出至 ${sc.fileName || sc.filePath}`);
+        return true;
+      } catch (err) {
+        showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
+    },
+    [doc, showExportNotice, showToast],
+  );
+
+  const handleOpenExportedFile = useCallback(
+    async (filePath: string) => {
+      if (!appRef.current || connState === 'standalone') return;
+      const normalized = filePath.replace(/\\/g, '/');
+      const uri = normalized.startsWith('/') ? `file://${normalized}` : `file:///${normalized}`;
+      try {
+        const res = await appRef.current.request(
+          {
+            method: 'com.google.antigravity/toggle-aux-pane',
+            params: { tabType: 'fileView', uri },
+          } as unknown as Parameters<McpApp['request']>[0],
+          ResultSchema,
+        );
+        if ((res as { isError?: boolean })?.isError) {
+          showToast('宿主未能打开预览，可点击复制路径在本地打开');
+        }
+      } catch {
+        showToast('当前视图不支持直接打开，可点击复制路径在本地打开');
+      }
+    },
+    [connState, showToast],
+  );
+
+  const handleExportMarkdown = useCallback(async () => {
+    if (!doc) return;
+    if (connState !== 'standalone' && capabilities.serverTools && appRef.current) {
+      const md = buildMarkdownOutline(doc);
+      await exportFileViaServer('md', md);
+      return;
+    }
+    exportMarkdown(doc);
+    showToast('已导出 Markdown 文件');
+  }, [doc, connState, capabilities.serverTools, exportFileViaServer, showToast]);
+
+  const handleCopyMarkdown = useCallback(async () => {
+    if (!doc) return;
+    const ok = await copyMarkdownToClipboard(doc);
+    showToast(ok ? '已复制 Markdown 大纲到剪贴板' : '复制失败，请使用导出 .md 文件');
+  }, [doc, showToast]);
+
+  const handleExportSvg = useCallback(async () => {
+    if (!doc) return;
+    if (viewMode !== 'canvas') {
+      setViewMode('canvas');
+      setPendingImageExport('svg');
+      return;
+    }
+    if (connState !== 'standalone' && capabilities.serverTools && appRef.current) {
+      const svgText = buildSvgContent(svgRef.current);
+      if (!svgText) {
+        showToast('当前画布未就绪，导出失败');
+        return;
+      }
+      await exportFileViaServer('svg', svgText);
+      return;
+    }
+    const ok = exportSvg(svgRef.current, doc.title);
+    showToast(ok ? '已导出 SVG 矢量图' : '当前画布未就绪，导出失败');
+  }, [doc, viewMode, connState, capabilities.serverTools, exportFileViaServer, showToast]);
+
+  const handleExportPng = useCallback(async () => {
+    if (!doc) return;
+    if (viewMode !== 'canvas') {
+      setViewMode('canvas');
+      setPendingImageExport('png');
+      return;
+    }
+    if (connState !== 'standalone' && capabilities.serverTools && appRef.current) {
+      const pngBase64 = await buildPngBase64(svgRef.current);
+      if (!pngBase64) {
+        showToast('导出 PNG 失败');
+        return;
+      }
+      await exportFileViaServer('png', pngBase64);
+      return;
+    }
+    const ok = await exportPng(svgRef.current, doc.title);
+    showToast(ok ? '已导出 PNG 高清图' : '导出 PNG 失败');
+  }, [doc, viewMode, connState, capabilities.serverTools, exportFileViaServer, showToast]);
+
+  // 大纲视图触发 SVG/PNG 导出时，等待切回画布并渲染后再执行序列化
+  useEffect(() => {
+    if (!pendingImageExport || viewMode !== 'canvas' || !doc) return;
+    let cancelled = false;
+    const raf1 = requestAnimationFrame(() => {
+      requestAnimationFrame(async () => {
+        if (cancelled) return;
+        const format = pendingImageExport;
+        setPendingImageExport(null);
+        if (connState !== 'standalone' && capabilities.serverTools && appRef.current) {
+          if (format === 'svg') {
+            const svgText = buildSvgContent(svgRef.current);
+            if (!svgText) {
+              showToast('当前画布未就绪，导出失败');
+              return;
+            }
+            await exportFileViaServer('svg', svgText);
+          } else {
+            const pngBase64 = await buildPngBase64(svgRef.current);
+            if (!pngBase64) {
+              showToast('导出 PNG 失败');
+              return;
+            }
+            await exportFileViaServer('png', pngBase64);
+          }
+          return;
+        }
+        if (format === 'svg') {
+          const ok = exportSvg(svgRef.current, doc.title);
+          showToast(ok ? '已导出 SVG 矢量图' : '当前画布未就绪，导出失败');
+        } else {
+          const ok = await exportPng(svgRef.current, doc.title);
+          showToast(ok ? '已导出 PNG 高清图' : '导出 PNG 失败');
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+    };
+  }, [
+    pendingImageExport,
+    viewMode,
+    doc,
+    connState,
+    capabilities.serverTools,
+    exportFileViaServer,
+    showToast,
+  ]);
 
   const handleToggleCollapse = useCallback((nodeId: string) => {
     setCollapsedIds((prev) => {
@@ -649,6 +1150,9 @@ export default function App() {
         if (payload?.maps) {
           setMaps(payload.maps);
         }
+        if (payload?.historyState) {
+          setHistoryState(payload.historyState);
+        }
         showToast('已创建分叉新对话并记录到节点');
       } catch (err) {
         showToast(`分叉失败：${err instanceof Error ? err.message : String(err)}`);
@@ -693,6 +1197,17 @@ export default function App() {
     ];
   }, [doc, maps]);
 
+  const filterState = useMemo(
+    () =>
+      computeFilterSets(
+        doc?.nodes ?? [],
+        searchQuery,
+        statusFilter,
+        onlyStarred,
+      ),
+    [doc?.nodes, searchQuery, statusFilter, onlyStarred],
+  );
+
   const isMapEmpty = Boolean(doc && doc.nodes.length <= 1);
   const canSendAiMessage = connState === 'standalone' || capabilities.message;
   const aiBusy = Boolean(aiActionPending);
@@ -702,184 +1217,91 @@ export default function App() {
       {toast && <div className="toast">{toast}</div>}
 
       {/* 顶部工具栏 */}
-      <div className="toolbar">
-        <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
-          <div className="segmented" role="tablist" aria-label="视图切换">
-            <button
-              type="button"
-              className={viewMode === 'canvas' ? 'active' : ''}
-              onClick={() => setViewMode('canvas')}
-            >
-              <GitBranch size={13} />
-              <span>导图</span>
-            </button>
-            <button
-              type="button"
-              className={viewMode === 'outline' ? 'active' : ''}
-              onClick={() => setViewMode('outline')}
-            >
-              <ListTree size={13} />
-              <span>大纲</span>
-            </button>
-          </div>
+      <Toolbar
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        autoFollow={autoFollow}
+        onToggleAutoFollow={() => setAutoFollow((v) => !v)}
+        loading={loading}
+        onRefresh={() => void loadMapById(doc?.conversationId)}
+        aiActionPending={aiActionPending}
+        confirmRebuild={confirmRebuild}
+        rebuildBtnRef={rebuildBtnRef}
+        onSyncClick={handleSyncClick}
+        onRebuildClick={handleRebuildClick}
+        onBackfillClick={handleBackfillClick}
+        capabilities={capabilities}
+        connState={connState}
+        doc={doc}
+        mapOptions={mapOptions}
+        onSelectMap={(cid) => void loadMapById(cid)}
+        searchQuery={searchQuery}
+        onSearchQueryChange={setSearchQuery}
+        statusFilter={statusFilter}
+        onStatusFilterChange={setStatusFilter}
+        onlyStarred={onlyStarred}
+        onToggleOnlyStarred={() => setOnlyStarred((v) => !v)}
+        isFiltering={filterState.isFiltering}
+        matchedCount={filterState.matchedIds.size}
+        onResetFilters={handleResetFilters}
+        onAddNode={() => void handleAddNode()}
+        historyState={historyState}
+        historyBusy={historyBusy}
+        onUndo={() => void handleHistoryNavigate('undo')}
+        onRedo={() => void handleHistoryNavigate('redo')}
+        onExportMarkdown={() => void handleExportMarkdown()}
+        onCopyMarkdown={() => void handleCopyMarkdown()}
+        onExportSvg={() => void handleExportSvg()}
+        onExportPng={() => void handleExportPng()}
+      />
 
-          <div className="toolbar-actions">
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={handleSyncClick}
-              disabled={aiBusy || !canSendAiMessage}
-              title={
-                canSendAiMessage
-                  ? '一键同步：让 AI 增量补齐当前对话遗漏节点'
-                  : '当前宿主不支持向对话发送消息'
-              }
-            >
-              <Sparkles size={12} className={aiActionPending === 'sync' ? 'spin' : undefined} />
-              <span>{aiActionPending === 'sync' ? '同步中' : '同步'}</span>
-            </button>
-
-            <button
-              ref={rebuildBtnRef}
-              type="button"
-              className={`icon-btn${confirmRebuild ? ' confirm-warning' : ''}`}
-              onClick={handleRebuildClick}
-              disabled={aiBusy || !canSendAiMessage}
-              title={
-                !canSendAiMessage
-                  ? '当前宿主不支持向对话发送消息'
-                  : confirmRebuild
-                    ? '再次点击确认执行全量重整（服务端会自动保留历史快照）'
-                    : '全量重整：让 AI 重新归纳整棵思维导图结构'
-              }
-            >
-              <Layers size={12} className={aiActionPending === 'rebuild' ? 'spin' : undefined} />
-              <span>
-                {aiActionPending === 'rebuild'
-                  ? '重整中'
-                  : confirmRebuild
-                    ? '确认重整?'
-                    : '重整'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              className={`icon-btn icon-only${autoFollow ? ' active' : ''}`}
-              onClick={() => setAutoFollow((v) => !v)}
-              aria-label={autoFollow ? '关闭增量更新自动居中' : '开启增量更新自动居中'}
-              title={
-                autoFollow
-                  ? '增量更新自动居中已开启（点击关闭）'
-                  : '增量更新自动居中已关闭（点击开启）'
-              }
-            >
-              <Crosshair size={13} />
-            </button>
-
-            {capabilities.serverTools && (
-              <button
-                type="button"
-                className="icon-btn icon-only"
-                onClick={() => loadMapById(doc?.conversationId)}
-                disabled={loading}
-                aria-label="从服务端刷新导图"
-                title="从服务端重新拉取最新导图"
-              >
-                <RefreshCw size={13} className={loading ? 'spin' : undefined} />
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="map-switcher-wrap" ref={switcherRef}>
-          <button
-            type="button"
-            className={`map-switcher-trigger${switcherOpen ? ' open' : ''}`}
-            aria-haspopup="listbox"
-            aria-expanded={switcherOpen}
-            aria-label="切换历史对话导图"
-            disabled={!doc || (connState !== 'standalone' && !capabilities.serverTools)}
-            onClick={() => setSwitcherOpen((v) => !v)}
-          >
-            <span className="map-switcher-title">
-              {doc ? doc.title : '等待加载导图...'}
+      {exportResult && (
+        <div className="export-result-banner" role="status" aria-label="导出结果">
+          <div className="export-result-main">
+            <Check size={13} style={{ color: 'var(--mm-status-conclusion)', flexShrink: 0 }} />
+            <span className="export-result-label">已保存：</span>
+            <span className="export-result-path" title={exportResult.filePath}>
+              {exportResult.filePath}
             </span>
-            {doc && (
-              <span className="map-switcher-meta">
-                {doc.nodes.length} 节点 · v{doc.version}
-              </span>
-            )}
-            <ChevronDown
-              size={14}
-              className={`map-switcher-chevron${switcherOpen ? ' open' : ''}`}
-            />
-          </button>
-
-          {switcherOpen && (
-            <div className="map-switcher-menu" role="listbox" aria-label="历史导图列表">
-              <div className="map-switcher-header">
-                历史导图（{mapOptions.length}）
-              </div>
-              <div className="map-switcher-list">
-                {mapOptions.map((item) => {
-                  const isActive = item.conversationId === doc?.conversationId;
-                  const timeStr = formatMapTime(item.updatedAt);
-                  return (
-                    <button
-                      key={item.conversationId}
-                      type="button"
-                      role="option"
-                      aria-selected={isActive}
-                      className={`map-switcher-item${isActive ? ' active' : ''}`}
-                      onClick={() => {
-                        setSwitcherOpen(false);
-                        if (!isActive) {
-                          loadMapById(item.conversationId);
-                        }
-                      }}
-                    >
-                      <div className="map-switcher-item-main">
-                        <span className="map-switcher-item-title">{item.title}</span>
-                        <span className="map-switcher-item-sub">
-                          {item.nodeCount} 节点{timeStr ? ` · ${timeStr}` : ''}
-                        </span>
-                      </div>
-                      {isActive && (
-                        <Check
-                          size={14}
-                          style={{ color: 'var(--mm-accent)', flexShrink: 0 }}
-                        />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-              {mapOptions.length <= 1 && (
-                <div className="map-switcher-foot">
-                  在其他对话打开导图后可在此快速切换
-                </div>
-              )}
-              <div className="map-switcher-actions">
+          </div>
+          <div className="fallback-banner-actions">
+            <button
+              type="button"
+              className="export-result-btn"
+              onClick={() => {
+                void copyTextToClipboard(exportResult.filePath).then((ok) =>
+                  showToast(ok ? '已复制导出路径' : '复制路径失败'),
+                );
+              }}
+              title="复制完整文件路径"
+            >
+              <Copy size={11} />
+              <span>复制</span>
+            </button>
+            {(exportResult.format === 'md' || exportResult.format === 'svg') &&
+              connState !== 'standalone' && (
                 <button
                   type="button"
-                  className="map-switcher-action-btn"
-                  disabled={aiBusy || !canSendAiMessage}
-                  onClick={() => {
-                    setSwitcherOpen(false);
-                    handleBackfillClick();
-                  }}
+                  className="export-result-btn"
+                  onClick={() => void handleOpenExportedFile(exportResult.filePath)}
+                  title="在侧边栏打开预览"
                 >
-                  <History size={13} className={aiActionPending === 'backfill' ? 'spin' : undefined} />
-                  <span>
-                    {aiActionPending === 'backfill' ? '正在回溯补图...' : '为左侧当前对话回溯补图'}
-                  </span>
+                  <FolderOpen size={11} />
+                  <span>打开</span>
                 </button>
-              </div>
-            </div>
-          )}
+              )}
+            <button
+              type="button"
+              className="empty-guide-close"
+              onClick={() => setExportResult(null)}
+              aria-label="关闭导出提示"
+              title="关闭"
+            >
+              <X size={12} />
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {doc && !isMapEmpty && resolvedBy === 'fallback' && !dismissedFallbackBanner && (
         <div className="fallback-banner" role="region" aria-label="历史导图回溯提示">
@@ -922,6 +1344,7 @@ export default function App() {
           </div>
         ) : viewMode === 'canvas' ? (
           <MindMapCanvas
+            svgRef={svgRef}
             conversationId={doc.conversationId}
             nodes={doc.nodes}
             selectedNodeId={selectedNodeId}
@@ -932,6 +1355,12 @@ export default function App() {
             updatedNodeIds={updatedNodeIds}
             focusNodeId={focusNodeId}
             focusTrigger={focusTrigger}
+            isFiltering={filterState.isFiltering}
+            matchedIds={filterState.matchedIds}
+            visibleIds={filterState.visibleIds}
+            onResetFilters={handleResetFilters}
+            onEditNode={handleEditNode}
+            onReparentNode={(nid, pid) => void handleReparentNode(nid, pid)}
           />
         ) : (
           <OutlineView
@@ -942,6 +1371,13 @@ export default function App() {
             onToggleCollapse={handleToggleCollapse}
             newNodeIds={newNodeIds}
             updatedNodeIds={updatedNodeIds}
+            searchQuery={searchQuery}
+            isFiltering={filterState.isFiltering}
+            matchedIds={filterState.matchedIds}
+            visibleIds={filterState.visibleIds}
+            onResetFilters={handleResetFilters}
+            onEditNode={handleEditNode}
+            onReparentNode={(nid, pid) => void handleReparentNode(nid, pid)}
           />
         )}
 
@@ -1006,11 +1442,15 @@ export default function App() {
           conversationId={doc.conversationId}
           capabilities={capabilities}
           isStandalone={connState === 'standalone'}
+          autoEditToken={autoEditToken}
           onClose={() => setSelectedNodeId(null)}
           onSelectNode={handleSelectNode}
           onFetchTurnDetails={handleFetchTurnDetails}
           onCiteContext={handleCiteContext}
           onForkConversation={handleForkConversation}
+          onUpdateNode={handleUpdateNode}
+          onAddChildNode={(pid) => handleAddNode(pid)}
+          onDeleteNode={handleDeleteNode}
           onOpenLink={handleOpenLink}
         />
       )}
