@@ -116,6 +116,7 @@ export default function MindMapCanvas({
   onReparentNode,
 }: MindMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const spacePanRef = useRef<boolean>(false);
   const internalSvgRef = useRef<SVGSVGElement | null>(null);
   const setSvgElement = useCallback(
     (el: SVGSVGElement | null) => {
@@ -129,6 +130,7 @@ export default function MindMapCanvas({
 
   const [transform, setTransform] = useState({ x: 32, y: 160, scale: 1 });
   const [isPanning, setIsPanning] = useState(false);
+  const [spacePressed, setSpacePressed] = useState(false);
   const [dragPreview, setDragPreview] = useState<{
     nodeId: string;
     label: string;
@@ -345,24 +347,95 @@ export default function MindMapCanvas({
     });
   }, []);
 
-  const handleWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
+  const hasCanvas =
+    nodes.length > 0 && !(isFiltering && matchedIds && matchedIds.size === 0);
+
+  // 使用原生 non-passive wheel 监听：触控板双指滑动自由平移，双指捏合/张开（或 Ctrl/Cmd+滚轮）平滑缩放
+  useEffect(() => {
+    if (!hasCanvas) return;
     const el = containerRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const pointerX = e.clientX - rect.left;
-    const pointerY = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
 
-    setTransform((prev) => {
-      const nextScale = clampScale(prev.scale * factor);
-      const ratio = nextScale / prev.scale;
-      return {
-        scale: nextScale,
-        x: pointerX - (pointerX - prev.x) * ratio,
-        y: pointerY - (pointerY - prev.y) * ratio,
-      };
-    });
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const deltaUnit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+
+      if (e.ctrlKey || e.metaKey) {
+        const rect = el.getBoundingClientRect();
+        const pointerX = e.clientX - rect.left;
+        const pointerY = e.clientY - rect.top;
+        const dy = e.deltaY * deltaUnit;
+        const clampedDy = Math.max(-60, Math.min(60, dy));
+        const factor = Math.exp(-clampedDy * 0.006);
+
+        setTransform((prev) => {
+          const nextScale = clampScale(prev.scale * factor);
+          const ratio = nextScale / prev.scale;
+          return {
+            scale: nextScale,
+            x: pointerX - (pointerX - prev.x) * ratio,
+            y: pointerY - (pointerY - prev.y) * ratio,
+          };
+        });
+        return;
+      }
+
+      const dx = e.deltaX * deltaUnit;
+      const dy = e.deltaY * deltaUnit;
+      const panX = e.shiftKey && dx === 0 ? dy : dx;
+      const panY = e.shiftKey && dx === 0 ? 0 : dy;
+
+      setTransform((prev) => ({
+        ...prev,
+        x: prev.x - panX,
+        y: prev.y - panY,
+      }));
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+    };
+  }, [hasCanvas]);
+
+  // 监听 Space 空格键：按住空格即可在画布任意位置 360° 零锁定自由抓手拖动（不误触节点拖拽）
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || isEditableTarget(e.target)) return;
+      e.preventDefault();
+      if (!spacePanRef.current) {
+        spacePanRef.current = true;
+        setSpacePressed(true);
+      }
+    };
+
+    const resetSpace = () => {
+      if (spacePanRef.current) {
+        spacePanRef.current = false;
+        setSpacePressed(false);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        resetSpace();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', resetSpace);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', resetSpace);
+    };
   }, []);
 
   const findDropTarget = useCallback(
@@ -386,6 +459,7 @@ export default function MindMapCanvas({
 
   const handleNodePointerDown = useCallback(
     (e: React.PointerEvent<SVGGElement>, node: MindMapNode) => {
+      if (spacePanRef.current || e.button === 1) return;
       if (e.button !== 0 || !onReparentNode || node.id === 'root') return;
       e.stopPropagation();
       nodeDragRef.current = {
@@ -404,7 +478,10 @@ export default function MindMapCanvas({
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<SVGSVGElement>) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 && e.button !== 1) return;
+      if (e.button === 1) {
+        e.preventDefault();
+      }
       panStateRef.current = {
         active: true,
         pointerId: e.pointerId,
@@ -536,10 +613,10 @@ export default function MindMapCanvas({
   }
 
   return (
-    <div ref={containerRef} className="canvas-container" onWheel={handleWheel}>
+    <div ref={containerRef} className="canvas-container">
       <svg
         ref={setSvgElement}
-        className={`canvas-svg${isPanning ? ' panning' : ''}`}
+        className={`canvas-svg${isPanning ? ' panning' : ''}${spacePressed ? ' space-pan' : ''}`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
@@ -812,7 +889,7 @@ export default function MindMapCanvas({
         </g>
       </svg>
 
-      <div className="canvas-hint">滚轮缩放 · 拖空白平移 · 拖节点换父级 · 双击编辑</div>
+      <div className="canvas-hint">双指/Space拖动平移 · 捏合/Ctrl滚轮缩放 · 拖节点换父级 · 双击编辑</div>
 
       <div className="canvas-controls">
         <button type="button" title="缩小" onClick={() => zoomBy(0.85)}>

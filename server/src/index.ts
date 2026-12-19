@@ -185,16 +185,6 @@ const AUX_PANE_META = {
   },
 };
 
-const MODEL_AUX_PANE_META = {
-  ui: {
-    resourceUri: APP_URI,
-    visibility: ['model'],
-  },
-  'com.google.antigravity/ui': {
-    entrypoints: [{ type: 'aux_pane', title: '思维导图' }],
-  },
-};
-
 const APP_ONLY_META = {
   ui: {
     visibility: ['app'],
@@ -300,7 +290,7 @@ server.registerTool(
   },
 );
 
-// 2. update_mindmap (model, aux_pane auto-refresh)
+// 2. update_mindmap (model-only background tool; side pane polls via app_poll_sync)
 server.registerTool(
   'update_mindmap',
   {
@@ -318,7 +308,6 @@ server.registerTool(
         .min(1)
         .describe('增量操作数组：支持 add / update / move / delete'),
     },
-    _meta: MODEL_AUX_PANE_META,
   },
   async ({ conversationId, title, workspacePath, parentConversationId, tags, operations }, extra) => {
     const { convId, resolvedBy } = resolveConversation(conversationId, extra, 'explicit');
@@ -340,7 +329,7 @@ server.registerTool(
   },
 );
 
-// 3. rebuild_mindmap (model, aux_pane auto-refresh)
+// 3. rebuild_mindmap (model-only background tool; side pane polls via app_poll_sync)
 server.registerTool(
   'rebuild_mindmap',
   {
@@ -367,7 +356,6 @@ server.registerTool(
         .min(1)
         .describe('完整节点列表，必须包含 id 为 "root" 且 parentId 为 null 的根节点'),
     },
-    _meta: MODEL_AUX_PANE_META,
   },
   async ({ conversationId, title, workspacePath, parentConversationId, tags, nodes }, extra) => {
     const { convId, resolvedBy } = resolveConversation(conversationId, extra, 'explicit');
@@ -411,6 +399,95 @@ server.registerTool(
         transcriptMeta: getTranscriptMeta(convId),
         resolvedBy,
         historyState: store.getHistoryState(convId),
+      },
+    };
+  },
+);
+
+// 4b. app_poll_sync (app-only lightweight background sync check)
+server.registerTool(
+  'app_poll_sync',
+  {
+    title: 'Poll MindMap Sync State',
+    description: 'Lightweight sync check for background AI updates without re-fetching unchanged data (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      knownVersion: z.number().int().optional(),
+      knownUpdatedAt: z.string().optional(),
+      knownLastActiveKey: z.string().optional(),
+      knownMapsSignature: z.string().optional(),
+      autoFollow: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({
+    conversationId,
+    knownVersion,
+    knownUpdatedAt,
+    knownLastActiveKey,
+    knownMapsSignature,
+    autoFollow,
+  }) => {
+    const maps = store.listMaps();
+    const mapsSignature = maps
+      .map((m) => `${m.conversationId}:${m.updatedAt}:${m.nodeCount}`)
+      .join('|');
+    const lastActiveId = store.getLastActiveConversationId();
+    const lastActiveEntry =
+      (lastActiveId ? maps.find((m) => m.conversationId === lastActiveId) : undefined) ?? maps[0];
+    const lastActiveKey = lastActiveEntry
+      ? `${lastActiveEntry.conversationId}:${lastActiveEntry.updatedAt}:${lastActiveEntry.nodeCount}`
+      : '';
+
+    const switchedToActive = Boolean(
+      autoFollow &&
+        knownLastActiveKey &&
+        lastActiveKey &&
+        lastActiveKey !== knownLastActiveKey &&
+        lastActiveEntry &&
+        lastActiveEntry.conversationId !== conversationId,
+    );
+
+    const targetConvId = switchedToActive
+      ? lastActiveEntry!.conversationId
+      : conversationId || lastActiveEntry?.conversationId;
+
+    const doc = targetConvId ? store.getMap(targetConvId) : null;
+    const docChanged = Boolean(
+      doc &&
+        (switchedToActive ||
+          doc.conversationId !== conversationId ||
+          doc.version !== knownVersion ||
+          doc.updatedAt !== knownUpdatedAt),
+    );
+    const mapsChanged = Boolean(knownMapsSignature && mapsSignature !== knownMapsSignature);
+
+    if (!docChanged && !mapsChanged) {
+      return {
+        content: [{ type: 'text', text: 'unchanged' }],
+        structuredContent: {
+          changed: false,
+          lastActiveKey,
+          mapsSignature,
+        },
+      };
+    }
+
+    return {
+      content: [{ type: 'text', text: doc ? summarizeDoc(doc) : 'maps-updated' }],
+      structuredContent: {
+        changed: true,
+        lastActiveKey,
+        mapsSignature,
+        maps,
+        ...(docChanged && doc
+          ? {
+              document: doc,
+              transcriptMeta: getTranscriptMeta(doc.conversationId),
+              historyState: store.getHistoryState(doc.conversationId),
+              ...(switchedToActive ? { resolvedBy: 'explicit' as const } : {}),
+            }
+          : {}),
       },
     };
   },

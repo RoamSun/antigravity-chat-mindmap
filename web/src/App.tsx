@@ -60,6 +60,8 @@ interface ToolPayload {
   resolvedBy?: MapResolveSource;
   historyState?: HistoryState;
   changed?: boolean;
+  lastActiveKey?: string;
+  mapsSignature?: string;
 }
 
 const EMPTY_HISTORY_STATE: HistoryState = {
@@ -115,6 +117,10 @@ export default function App() {
   const aiPendingTimerRef = useRef<number | null>(null);
   const exportNoticeTimerRef = useRef<number | null>(null);
   const aiActionPendingRef = useRef<AiActionType | null>(null);
+  const lastActiveKeyRef = useRef<string>('');
+  const mapsSignatureRef = useRef<string>('');
+  const pollInFlightRef = useRef<boolean>(false);
+  const savingLocalRef = useRef<boolean>(false);
 
   const [connState, setConnState] = useState<ConnectionState>('connecting');
   const [capabilities, setCapabilities] = useState<HostCapabilitiesState>({
@@ -146,7 +152,7 @@ export default function App() {
   const [selectedWorkspacePath, setSelectedWorkspacePath] = useState<string>('');
   const [includedSessionIds, setIncludedSessionIds] = useState<string[] | null>(null);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
-  const [includeUncategorized, setIncludeUncategorized] = useState<boolean>(true);
+  const [includeUncategorized, setIncludeUncategorized] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<ViewMode>('canvas');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [autoEditToken, setAutoEditToken] = useState<number>(0);
@@ -428,6 +434,116 @@ export default function App() {
     };
   }, [applyHostContext, applyIncomingDocument, invalidateTurnCache, showToast]);
 
+  // 后台轻量轮询同步：update_mindmap / rebuild_mindmap 作为纯后台工具运行时，实时同步侧边栏与工作区视图
+  useEffect(() => {
+    if (connState !== 'connected' || !capabilities.serverTools) return;
+    let disposed = false;
+
+    const pollOnce = async () => {
+      if (
+        disposed ||
+        pollInFlightRef.current ||
+        savingLocalRef.current ||
+        document.visibilityState === 'hidden' ||
+        !appRef.current
+      ) {
+        return;
+      }
+
+      pollInFlightRef.current = true;
+      try {
+        const currentDoc = prevDocRef.current;
+        const raw = await appRef.current.callServerTool({
+          name: 'app_poll_sync',
+          arguments: {
+            conversationId: currentDoc?.conversationId,
+            knownVersion: currentDoc?.version,
+            knownUpdatedAt: currentDoc?.updatedAt,
+            knownLastActiveKey: lastActiveKeyRef.current || undefined,
+            knownMapsSignature: mapsSignatureRef.current || undefined,
+            autoFollow: autoFollowRef.current,
+          },
+        });
+        if (disposed || savingLocalRef.current) return;
+
+        const payload = extractPayload(raw);
+        if (!payload) return;
+
+        if (typeof payload.lastActiveKey === 'string') {
+          lastActiveKeyRef.current = payload.lastActiveKey;
+        }
+        if (typeof payload.mapsSignature === 'string') {
+          mapsSignatureRef.current = payload.mapsSignature;
+        }
+        if (!payload.changed) return;
+
+        if (payload.transcriptMeta) {
+          setTranscriptMeta(payload.transcriptMeta);
+        }
+        if (payload.historyState) {
+          setHistoryState(payload.historyState);
+        }
+        if (payload.resolvedBy) {
+          setResolvedBy(payload.resolvedBy);
+          if (payload.resolvedBy === 'explicit') {
+            setDismissedFallbackBanner(false);
+          }
+        }
+        const inWorkspace = scopeModeRef.current === 'workspace';
+        if (payload.document) {
+          invalidateTurnCache(payload.document.conversationId);
+          applyIncomingDocument(payload.document, { silent: inWorkspace });
+          if (aiActionPendingRef.current) {
+            setAiActionPending(null);
+            if (aiPendingTimerRef.current !== null) {
+              window.clearTimeout(aiPendingTimerRef.current);
+              aiPendingTimerRef.current = null;
+            }
+            showToast('思维导图已同步更新');
+          }
+        }
+        if (payload.maps) {
+          setMaps(payload.maps);
+        }
+        if (inWorkspace && (payload.document || payload.maps)) {
+          void loadWorkspaceMapRef.current?.({ preserveCollapsed: true, silent: true });
+        }
+      } catch {
+        // 静默忽略偶发轮询超时或视图卸载中断
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    };
+
+    const intervalMs = aiActionPending ? 1200 : 2500;
+    const timer = window.setInterval(() => {
+      void pollOnce();
+    }, intervalMs);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void pollOnce();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    // 连接就绪后建立初始同步基准
+    void pollOnce();
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [
+    connState,
+    capabilities.serverTools,
+    aiActionPending,
+    applyIncomingDocument,
+    invalidateTurnCache,
+    showToast,
+  ]);
+
   const loadMapById = useCallback(
     async (targetConversationId?: string): Promise<MindMapDocument | null> => {
       const mcpApp = appRef.current;
@@ -594,6 +710,7 @@ export default function App() {
         return;
       }
 
+      savingLocalRef.current = true;
       try {
         const res = await appRef.current.callServerTool({
           name: 'app_save_map',
@@ -623,6 +740,8 @@ export default function App() {
           setDoc(prevSnapshot);
         }
         showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        savingLocalRef.current = false;
       }
     },
     [connState, capabilities.serverTools, showToast],
