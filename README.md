@@ -18,6 +18,12 @@
 
 **Chat MindMap** is a native side-pane (`aux_pane`) plugin for **Antigravity** built on MCP Apps. It turns long, linear AI conversations into an interactive semantic mind map so you can grasp the big picture, jump back to exact turn transcripts, reuse context across chats, and export structured takeaways.
 
+### Screenshots
+
+| Mind Map Canvas (Workspace View) | Outline View | Detail Drawer & Turn Transcript |
+| :---: | :---: | :---: |
+| <img src="docs/images/canvas-view.jpg" width="260" alt="Mind Map Canvas View" /> | <img src="docs/images/outline-view.jpg" width="260" alt="Outline View" /> | <img src="docs/images/detail-drawer.jpg" width="260" alt="Detail Drawer and Turn Transcript" /> |
+
 ### Features
 
 - **Dual Views**: Switch seamlessly between an interactive SVG **Mind Map Canvas** (powered by `d3-hierarchy`) and a compact **Outline View** designed for narrow side panes.
@@ -96,6 +102,12 @@ Released under the [MIT License](./LICENSE).
 ## 简体中文
 
 **Chat MindMap** 是一款面向 **Antigravity** 的原生侧边栏（`aux_pane`）思维导图插件，基于 MCP Apps 构建。它能够将冗长的线性 AI 对话自动梳理为可交互的语义思维导图，帮助你一眼看清全局脉络、就地回看完整对话原文、跨对话复用上下文并导出结构化沉淀。
+
+### 界面预览
+
+| 思维导图画布（工作区视角） | 大纲视图 | 详情抽屉与原文回溯 |
+| :---: | :---: | :---: |
+| <img src="docs/images/canvas-view.jpg" width="260" alt="思维导图画布视图" /> | <img src="docs/images/outline-view.jpg" width="260" alt="大纲视图" /> | <img src="docs/images/detail-drawer.jpg" width="260" alt="详情抽屉与原文回溯" /> |
 
 ### 核心功能
 
